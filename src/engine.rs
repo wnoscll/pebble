@@ -42,17 +42,33 @@ pub struct Engine {
     child: Mutex<Option<Child>>,
     stopped_for_setup: AtomicBool,
     output: Arc<Choice>,
+    /// How loud songs are made. Without a choice Soloist decides.
+    loudness: Arc<Choice>,
+    /// The loudness that the running Soloist was started with.
+    started_loudness: Mutex<Option<String>>,
 }
 
 impl Engine {
-    pub fn new(root: &Path, output: Arc<Choice>) -> Self {
+    pub fn new(root: &Path, output: Arc<Choice>, loudness: Arc<Choice>) -> Self {
         Engine {
             folder: root.join("soloist"),
             setup: Mutex::default(),
             child: Mutex::default(),
             stopped_for_setup: AtomicBool::new(false),
             output,
+            loudness,
+            started_loudness: Mutex::default(),
         }
+    }
+
+    /// The user chose another loudness since Soloist was started.
+    pub fn has_other_loudness(&self) -> bool {
+        self.wanted_loudness() != *self.started_loudness.lock().unwrap()
+    }
+
+    /// Soloist does not start with a word it does not know.
+    fn wanted_loudness(&self) -> Option<String> {
+        self.loudness.get().filter(|name| crate::LOUDNESS.contains(&name.as_str()))
     }
 
     pub fn data_dir(&self) -> PathBuf {
@@ -228,6 +244,8 @@ impl Engine {
         // Left over after a crash, these would point at a port that is not ours.
         let _ = fs::remove_file(self.data_dir().join("ws.addr"));
         let _ = fs::remove_file(self.data_dir().join("ws.port"));
+        let loudness = self.wanted_loudness();
+        self.started_loudness.lock().unwrap().clone_from(&loudness);
         let mut child = Command::new(self.exe())
             .args(["--device-name", DEVICE_NAME, "--integrator-name", "pebble"])
             .args(["--ws", "127.0.0.1:0", "--cache-size", "256"])
@@ -236,6 +254,7 @@ impl Engine {
             .arg("--cache-dir")
             .arg(self.folder.join("cache"))
             .args(self.output.device().map(|(id, _)| ["--audio-device".to_owned(), id]).into_iter().flatten())
+            .args(loudness.map(|name| ["--volume-normalization".to_owned(), name]).into_iter().flatten())
             // Until pairing worked, the full log is needed to notice a bad key.
             .args((!self.is_paired()).then_some("--verbose"))
             .stdin(Stdio::null())
@@ -332,7 +351,11 @@ mod tests {
     #[ignore]
     fn installs_the_real_soloist() {
         let root = std::env::temp_dir().join(format!("pebble-install-{}", std::process::id()));
-        let engine = Engine::new(&root, Arc::new(Choice::load(root.join("output"))));
+        let engine = Engine::new(
+            &root,
+            Arc::new(Choice::load(root.join("output"))),
+            Arc::new(Choice::load(root.join("loudness"))),
+        );
         let result = engine.install();
         let installed = engine.exe().is_file();
         let ready = engine.is_ready();
@@ -344,7 +367,11 @@ mod tests {
     #[test]
     fn forgetting_deletes_the_key_and_the_sign_in() {
         let root = std::env::temp_dir().join(format!("pebble-forget-{}", std::process::id()));
-        let engine = Engine::new(&root, Arc::new(Choice::load(root.join("output"))));
+        let engine = Engine::new(
+            &root,
+            Arc::new(Choice::load(root.join("output"))),
+            Arc::new(Choice::load(root.join("loudness"))),
+        );
         assert_eq!(engine.forget(), Ok(()), "nothing to delete is fine");
         fs::create_dir_all(engine.data_dir()).unwrap();
         for file in ["soloist.exe", "key-saved", "paired", "data/session"] {
@@ -353,6 +380,20 @@ mod tests {
         assert!(engine.is_ready() && engine.is_paired());
         assert_eq!(engine.forget(), Ok(()));
         assert!(!engine.folder.exists() && !engine.is_ready() && !engine.is_paired());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn knows_when_the_loudness_was_changed() {
+        let root = std::env::temp_dir().join(format!("pebble-loudness-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let loudness = Arc::new(Choice::load(root.join("loudness")));
+        let engine = Engine::new(&root, Arc::new(Choice::load(root.join("output"))), loudness.clone());
+        assert!(!engine.has_other_loudness(), "nothing chosen");
+        loudness.set(Some("deafening".into())).unwrap();
+        assert!(!engine.has_other_loudness(), "not a word of Soloist");
+        loudness.set(Some("loud".into())).unwrap();
+        assert!(engine.has_other_loudness());
         let _ = fs::remove_dir_all(&root);
     }
 

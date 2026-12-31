@@ -6,6 +6,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 const PATIENCE: Duration = Duration::from_secs(5);
+/// Pebble ends Soloist first, which can take a while.
+const PATIENCE_FOR_THE_END: Duration = Duration::from_secs(30);
 
 pub struct Instance {
     lock: Option<File>,
@@ -13,11 +15,11 @@ pub struct Instance {
 }
 
 /// Returns `None` when Pebble already runs; that one is then asked to show
-/// its window.
-pub fn claim(folder: &Path) -> Option<Instance> {
+/// its window. `patient`: the one that runs is about to end, so it is waited for.
+pub fn claim(folder: &Path, patient: bool) -> Option<Instance> {
     let _ = fs::create_dir_all(folder);
     let port_file = folder.join("pebble.port");
-    let deadline = Instant::now() + PATIENCE;
+    let deadline = Instant::now() + if patient { PATIENCE_FOR_THE_END } else { PATIENCE };
     loop {
         // Without a usable lock file, starting unguarded beats not starting.
         let Ok(file) = File::options().create(true).write(true).truncate(false).open(folder.join("pebble.lock")) else {
@@ -35,7 +37,7 @@ pub fn claim(folder: &Path) -> Option<Instance> {
             Err(TryLockError::WouldBlock) => {}
         }
         // The other Pebble may still be starting or just closing.
-        if knock(&port_file) || Instant::now() > deadline {
+        if (!patient && knock(&port_file)) || Instant::now() > deadline {
             return None;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -79,13 +81,24 @@ mod tests {
     #[test]
     fn a_second_start_wakes_the_first() {
         let folder = std::env::temp_dir().join(format!("pebble-instance-{}", std::process::id()));
-        let first = claim(&folder).expect("nothing else runs here");
+        let first = claim(&folder, false).expect("nothing else runs here");
         assert!(first.lock.is_some());
         let (sender, woken) = channel();
         first.on_second_start(move || {
             let _ = sender.send(());
         });
-        assert!(claim(&folder).is_none());
+        assert!(claim(&folder, false).is_none());
         assert!(woken.recv_timeout(Duration::from_secs(5)).is_ok());
+    }
+
+    #[test]
+    fn a_new_pebble_waits_for_the_old_one_to_end() {
+        let folder = std::env::temp_dir().join(format!("pebble-instance-wait-{}", std::process::id()));
+        let first = claim(&folder, false).expect("nothing else runs here");
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(first);
+        });
+        assert!(claim(&folder, true).is_some_and(|second| second.lock.is_some()));
     }
 }

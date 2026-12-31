@@ -10,6 +10,10 @@ export global Painter {
     // The pebble jar: changes with every pebble, how far the newest one has
     // fallen, the color of the glass, and how many pixels wide it is.
     pure callback jar(int, float, color, int) -> image;
+    // The glow around a line of lyrics: the line, how much of it has been sung,
+    // the color, and how wide and high the text is. It is GLOW-ROOM wider and
+    // higher at every side than that.
+    pure callback glow(string, float, color, length, length) -> image;
 }
 
 export component PebbleJar inherits Rectangle {
@@ -56,16 +60,16 @@ export component PlayButton inherits Rectangle {
     opacity: root.enabled ? 1 : 0.4;
 
     property <float> paused-sign: root.playing ? 1 : 0;
-    animate paused-sign { duration: 240ms; easing: cubic-bezier(0.3, 0, 0.1, 1); }
+    animate paused-sign { duration: 180ms; easing: cubic-bezier(0.3, 0, 0.1, 1); }
     property <bool> down: touch.pressed && root.enabled;
     property <float> press: root.down ? 1 : 0;
-    // In at once, and back like a spring.
-    animate press { duration: root.down ? 60ms : 420ms; easing: root.down ? ease-out : cubic-bezier(0.3, 2.4, 0.5, 1); }
+    // In at once, and back softly.
+    animate press { duration: root.down ? 40ms : 180ms; easing: ease-out; }
     property <float> lit: touch.has-hover && root.enabled ? 1 : 0;
     animate lit { duration: Theme.quick; }
 
     Rectangle {
-        border-radius: self.width / 2;
+        border-radius: 11px;
         background: Theme.selected.mix(Theme.selected.with-alpha(0), root.lit);
     }
     Image {
@@ -84,5 +88,27 @@ export component PlayButton inherits Rectangle {
         pointer-event(event) => {
             if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) { root.clicked(); }
         }
+    }
+}
+
+// Draws a line of lyrics out of sight, for the shape of its glow.
+export component GlowLine inherits Window {
+    in property <string> line;
+    in property <length> wide;
+    in property <length> font;
+    in property <length> room;
+    out property <length> high: words.preferred-height;
+    no-frame: true;
+    background: transparent;
+    words := Text {
+        x: root.room;
+        y: root.room;
+        width: root.wide;
+        text: root.line;
+        font-family: "Segoe UI Variable Display";
+        font-size: root.font;
+        font-weight: 700;
+        color: white;
+        wrap: word-wrap;
     }
 }

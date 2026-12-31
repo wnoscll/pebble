@@ -1,8 +1,9 @@
 # Pebble
 
 A small, fast Spotify player for Windows and Android. No account with us, no
-servers of ours, no tracking: Pebble only talks to Spotify and, if you open the
-lyrics on Windows, to lrclib.net.
+servers of ours, no tracking: Pebble only talks to Spotify and, on Windows, to
+GitHub for new versions (you can switch that off) and to lrclib.net if you open the
+lyrics.
 
 ![Pebble on Windows](docs/windows.png)
 ![The large view of a song](docs/windows-song.png)
@@ -13,6 +14,11 @@ lyrics on Windows, to lrclib.net.
 (The songs, playlists and covers in the pictures are made up.)
 
 - Liked songs, playlists and search
+- On Windows the search shows songs, artists, albums and playlists together, best
+  result first, or only one kind. Before you type it lists what you opened last
+- On Windows your playlists stand in the order they have in Spotify
+- On Windows a choice of loudness, also the loud mode of Spotify, and the settings
+  tell how good the sound is that Spotify sends (up to lossless)
 - On Windows also pages for albums and artists: click an album or an artist beside
   any song. The + adds a song to the queue, to your liked songs or to a playlist,
   also a new one, and takes it out of your own playlists
@@ -22,7 +28,7 @@ lyrics on Windows, to lrclib.net.
   in the media controls of Windows
 - On Windows a **pebble jar**: every song you hear to its end drops in a pebble in
   the color of its cover
-- On Windows quiet sounds for the buttons, which the tray menu can switch off
+- On Windows quiet sounds for the buttons, which the settings can switch off
 - On Windows a choice of where to play (the button beside the volume): speakers,
   headphones, or Spotify on another device, which Pebble then controls
 - On Windows also your own music files, in a section of their own (see below)
@@ -32,6 +38,7 @@ lyrics on Windows, to lrclib.net.
   the bottom or press Ctrl+N, and Esc to go back
 - A window drawn without a browser engine, with a light and a dark theme. On
   Windows its buttons and bars take their color from the cover
+- Gets new versions by itself on Windows and starts them the next time
 - Stays in the Windows tray, or in the background of your phone, while music plays
 
 Pebble is not made, endorsed or supported by Spotify. It is a free hobby project
@@ -101,7 +108,10 @@ folder somewhere shorter, such as `C:\src\pebble`.
 newer) on Windows, but no Android SDK. See [mobile/README.md](mobile/README.md).
 
 **For others** – `release.ps1` builds both apps into `dist`, without the paths of
-your computer in them, together with the licences and checksums:
+your computer in them, together with the licences, checksums, `Pebble.zip` with an
+installer and a guide, and `update.json`. That file is signed with a key only the
+maker of Pebble has (`release.mjs`), and a Pebble installs nothing without it. In
+your own copy, put your own key and release address into `src/update.rs`.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File release.ps1
@@ -131,7 +141,7 @@ What it keeps, only on your device:
 |---|---|---|
 | Your sign-in (a refresh token) | Windows Credential Manager, entry "Pebble" | encrypted with a key from the Android Keystore |
 | Client ID and theme | `.pebble` in your user folder | the app's private storage |
-| Where your music files are, chosen sound output, button sounds on or off | `.pebble` in your user folder | – |
+| Where your music files are, chosen sound output and loudness, button sounds and updates on or off | `.pebble` in your user folder | – |
 | Your lists from Spotify and the ID of the account they belong to, so that only changes need loading | `.pebble` in your user folder | the app's private storage |
 | The pebble jar: only the colors, no songs or times | `.pebble` in your user folder | – |
 | Which requests Spotify has limited, and until when | `.pebble` in your user folder | the app's private storage |
@@ -153,6 +163,11 @@ only takes the account's ID from that answer.
 What it connects to: Spotify's sign-in, Web API, picture servers and, for the
 sound, Soloist (Windows) or the Web Playback SDK (Android). What Spotify learns
 from that is covered by [Spotify's privacy policy](https://www.spotify.com/privacy).
+
+On Windows also GitHub, shortly after the start and then every six hours, to look
+for a new version. GitHub gets Pebble's name and version and, like every server,
+your internet address. A new version is only installed if it is signed by the maker
+of Pebble. Settings, **Update by itself** switches this off.
 
 On Windows, while the lyrics are open, also lrclib.net. It gets the title, the
 artist and the length of the song that plays, Pebble's name and version, and, like

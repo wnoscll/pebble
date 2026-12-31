@@ -1,0 +1,156 @@
+import { Choices, TextButton, Theme } from "widgets.slint";
+
+component Section inherits VerticalLayout {
+    in property <string> title;
+    spacing: 6px;
+    Text {
+        text: root.title;
+        font-size: 13px;
+        font-weight: 600;
+        color: Theme.muted;
+    }
+    Rectangle {
+        border-radius: 12px;
+        background: Theme.hover;
+        VerticalLayout { @children }
+    }
+}
+
+// A name, what it means, and at the right what changes it.
+component Setting inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> note;
+    padding: 10px;
+    padding-left: 14px;
+    padding-right: 12px;
+    spacing: 16px;
+    VerticalLayout {
+        horizontal-stretch: 1;
+        alignment: center;
+        spacing: 2px;
+        Text { text: root.title; font-size: 14px; color: Theme.text; overflow: elide; }
+        if root.note != "": Text { text: root.note; font-size: 12px; color: Theme.muted; wrap: word-wrap; }
+    }
+    VerticalLayout {
+        alignment: center;
+        @children
+    }
+}
+
+component OnOff inherits TextButton {
+    in property <bool> on;
+    text: root.on ? "On" : "Off";
+    primary: root.on;
+    width: 58px;
+}
+
+export component SettingsView inherits Rectangle {
+    // Quiet, Normal, Loud, Off.
+    in property <int> loudness;
+    // How good the sound of the current song is; empty when Spotify does not say.
+    in property <string> quality;
+    in property <bool> sounds;
+    in property <string> sleep;
+    in property <bool> updates;
+    // The version that starts next time, and what else there is to say about it.
+    in property <string> newer;
+    in property <string> update-note;
+    // Spotify does not tell the order of the user's library to this sign-in.
+    in property <bool> asks-again;
+    callback toggle-theme(Point);
+    callback toggle-glow();
+    callback choose-loudness(int);
+    callback toggle-sounds();
+    callback cycle-sleep();
+    callback toggle-updates();
+    callback update-now();
+    callback sign-in-again();
+    callback sign-out();
+
+    clip: true;
+    Flickable {
+        content-width: self.width;
+        content-height: max(self.height, column.preferred-height);
+        column := VerticalLayout {
+            y: 0;
+            width: parent.width;
+            height: self.preferred-height;
+            padding-left: 6px;
+            padding-right: 14px;
+            padding-bottom: 40px;
+            spacing: 16px;
+            Section {
+                title: "Look";
+                Setting {
+                    title: "Theme";
+                    themes := Choices {
+                        names: ["Dark", "Light"];
+                        chosen: Theme.light ? 1 : 0;
+                        picked(i) => {
+                            if (i != self.chosen) {
+                                root.toggle-theme({ x: themes.absolute-position.x + themes.width / 2, y: themes.absolute-position.y + themes.height / 2 });
+                            }
+                        }
+                    }
+                }
+                Setting {
+                    title: "Glowing lyrics";
+                    note: "The words light up while they are sung";
+                    OnOff { label: "Glowing lyrics"; on: Theme.glow; clicked => { root.toggle-glow(); } }
+                }
+            }
+            Section {
+                title: "Sound";
+                Setting {
+                    title: "Loudness";
+                    note: "Loud is Spotify's loud mode. A song that plays stops for a moment";
+                    Choices {
+                        names: ["Quiet", "Normal", "Loud", "Off"];
+                        chosen: root.loudness;
+                        picked(i) => { if (i != self.chosen) { root.choose-loudness(i); } }
+                    }
+                }
+                Setting {
+                    title: root.quality != "" ? "Quality now: " + root.quality : "Quality";
+                    note: "Lossless is the best. Spotify's own app can change it while it plays on Pebble: Settings, Media Quality";
+                }
+                Setting {
+                    title: "Button sounds";
+                    note: "Quiet taps, as loud as the music";
+                    OnOff { label: "Button sounds"; on: root.sounds; clicked => { root.toggle-sounds(); } }
+                }
+                Setting {
+                    title: "Sleep timer";
+                    note: "Lets the music fade out and stops it";
+                    TextButton { label: "Sleep timer"; text: root.sleep != "" ? root.sleep : "Off"; primary: root.sleep != ""; clicked => { root.cycle-sleep(); } }
+                }
+            }
+            Section {
+                title: "New versions";
+                Setting {
+                    title: "Update by itself";
+                    note: "Gets new versions from GitHub. They start with the next start of Pebble";
+                    OnOff { label: "Update by itself"; on: root.updates; clicked => { root.toggle-updates(); } }
+                }
+                Setting {
+                    title: root.newer != "" ? "Pebble " + root.newer + " is ready" : "Look for a new version";
+                    note: root.update-note;
+                    TextButton { text: root.newer != "" ? "Restart" : "Look now"; primary: root.newer != ""; clicked => { root.update-now(); } }
+                }
+            }
+            Section {
+                title: "Account";
+                if root.asks-again: Setting {
+                    title: "Your library in Spotify's order";
+                    note: "Needs one new sign-in, because Pebble did not ask for that before. Until then Pebble sorts it by what you play here";
+                    TextButton { text: "Sign in again"; clicked => { root.sign-in-again(); } }
+                }
+                Setting {
+                    title: "Sign out";
+                    note: "Deletes your sign-in and all that Pebble saved on this computer";
+                    TextButton { text: "Sign out..."; clicked => { root.sign-out(); } }
+                }
+            }
+        }
+    }
+}

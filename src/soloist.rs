@@ -48,6 +48,8 @@ pub struct State {
     pub volume: u8,
     pub shuffle: bool,
     pub repeat: Repeat,
+    /// How good the sound is that Spotify sends, in words; empty when unknown.
+    pub quality: String,
 }
 
 /// A song that plays after the current one.
@@ -73,6 +75,7 @@ impl State {
                 self.set_position(&event["position"]);
                 self.set_volume(&event["volume"]);
                 self.set_options(&event["options"]);
+                self.set_quality(&event["audio_quality"]);
             }
             "device_changed" => self.set_active(&event["is_active"]),
             "track_changed" => self.set_item(&event["item"]),
@@ -139,6 +142,19 @@ impl State {
         if let Some(volume) = volume.as_u64() {
             self.volume = volume.min(100) as u8;
         }
+    }
+
+    fn set_quality(&mut self, quality: &Value) {
+        let Some(tier) = quality["tier"].as_str() else { return };
+        self.quality = match (tier, quality["source_bit_depth"].as_u64()) {
+            ("lossless", Some(bits)) => format!("Lossless, {bits}-bit"),
+            ("lossless", None) => "Lossless".into(),
+            ("very_high", _) => "Very high".into(),
+            ("high", _) => "High".into(),
+            ("normal", _) => "Normal".into(),
+            ("low", _) => "Low".into(),
+            _ => String::new(),
+        };
     }
 
     fn set_options(&mut self, options: &Value) {

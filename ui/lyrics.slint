@@ -31,7 +31,7 @@ component TimedLine inherits Rectangle {
     accessible-enabled: root.enabled;
     accessible-action-default => { if (root.enabled) { root.clicked(); } }
 
-    border-radius: 14px;
+    border-radius: 10px;
     background: touch.has-hover && root.enabled ? Theme.hover : transparent;
     changed aimed => { if (root.aimed) { root.show-at(root.y + root.height / 2); } }
 
@@ -51,6 +51,19 @@ component TimedLine inherits Rectangle {
         animate color { duration: 600ms; easing: ease-out; }
         opacity: root.current ? 0 : 1;
         wrap: word-wrap;
+    }
+    // Fades away when the light moves on.
+    property <float> glow: root.current && Theme.glow ? 1 : 0;
+    animate glow { duration: 350ms; easing: ease-out; }
+    if root.glow > 0: Image {
+        // As in GLOW_ROOM in src/glow.rs.
+        x: words.x - 24px;
+        y: words.y - 24px;
+        width: words.width + 48px;
+        height: words.preferred-height + 48px;
+        image-fit: ImageFit.fill;
+        opacity: root.glow;
+        source: Painter.glow(words.text, root.current ? root.sung : 9999, Theme.accent, words.width, words.preferred-height);
     }
     if root.current: StyledText {
         x: words.x;

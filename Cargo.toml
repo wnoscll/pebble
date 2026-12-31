@@ -1,6 +1,6 @@
 [package]
 name = "pebble"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2021"
 description = "A small Spotify player for Windows"
 license = "MIT"
@@ -15,6 +15,8 @@ ureq = "3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 keyring = { version = "3", default-features = false, features = ["windows-native"] }
 sha2 = "0.10"
+# Checks who signed a new version. The https connections use it already.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.22"
 getrandom = "0.3"
 open = "5"

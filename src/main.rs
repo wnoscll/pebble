@@ -7,6 +7,7 @@ mod covers;
 mod engine;
 mod files;
 mod glass;
+mod glow;
 mod hopes;
 mod instance;
 mod jar;
@@ -19,8 +20,13 @@ mod remote;
 mod sign;
 mod soloist;
 mod store;
+mod switch;
+mod update;
 
-use api::{Api, ApiError, Artist, Header, Item, Playlist, Start, Track};
+#[cfg(test)]
+mod pictures;
+
+use api::{Api, ApiError, Artist, Header, Item, Kind, Playlist, Start, Track};
 use chime::Sound;
 use covers::{Cache, Cover, Loader};
 use engine::{Engine, Notice, DEVICE_NAME};
@@ -46,6 +52,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use switch::Switch;
 use winit::platform::windows::{CornerPreference, WindowExtWindows};
 
 slint::include_modules!();
@@ -55,6 +62,7 @@ const COVER_SIZE: u32 = 136;
 /// Drawn sizes of the covers in and above lists, before screen scaling.
 const ROW_COVER: f32 = 44.0;
 const LIST_COVER: f32 = 104.0;
+const TOP_COVER: f32 = 92.0;
 /// Rows above and below the visible ones that get their covers early.
 const SPARE_ROWS: usize = 6;
 /// A little longer than the blend of two backdrops in main.slint.
@@ -75,9 +83,14 @@ const RESTART_LIMIT: Duration = Duration::from_secs(20);
 /// How long one player gets to fall silent before the other one starts.
 const SILENCE_LIMIT: Duration = Duration::from_secs(4);
 /// A song has to stay for so long before Pebble asks whether the user likes it.
-const HEART_DELAY: Duration = Duration::from_millis(900);
+const HEART_DELAY: Duration = Duration::from_millis(300);
+/// Pebble asks about the hearts of the next songs when it does not know them of
+/// so many.
+const HEARTS_AHEAD: usize = 2;
 /// Soloist's own news about the queue are cut off here.
 const QUEUE_NEWS: usize = 10;
+/// How loud Soloist can play, in the order of the settings.
+const LOUDNESS: [&str; 4] = ["quiet", "normal", "loud", "off"];
 /// Every step is a request then.
 const MAX_REMOTE_JUMP: usize = 8;
 /// The times of the sleep timer in minutes.
@@ -95,11 +108,17 @@ const LYRICS_DELAY: Duration = Duration::from_millis(250);
 const LYRICS_LEAD: u64 = 250;
 /// The light starts with the voice, but takes a moment to be seen.
 const LIGHT_LEAD: u64 = 90;
+/// When Pebble looks for a new version of itself after its start, and how often.
+const UPDATE_DELAY: Duration = Duration::from_secs(30);
+const UPDATE_PAUSE: Duration = Duration::from_secs(6 * 3600);
+/// Tells a new Pebble to wait until the old one is gone.
+const RESTARTED: &str = "--restarted";
 
 fn main() -> Result<(), slint::PlatformError> {
     // Not in AppData: programs started by packaged apps see a private copy of it.
     let root = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default().join(".pebble");
-    let Some(instance) = instance::claim(&root) else { return Ok(()) };
+    let restarted = std::env::args().any(|a| a == RESTARTED);
+    let Some(instance) = instance::claim(&root, restarted) else { return Ok(()) };
 
     let window = MainWindow::new()?;
     let tray = Tray::new()?;
@@ -165,21 +184,32 @@ fn main() -> Result<(), slint::PlatformError> {
     let (lyrics_wanted, lyrics_queue) = channel();
     let output = Arc::new(Choice::load(root.join("sound_output.txt")));
     let (chimes, chime_queue) = channel();
-    let sounds_file = root.join("button_sounds.txt");
-    let sounds = Arc::new(AtomicBool::new(!std::fs::read_to_string(&sounds_file).is_ok_and(|t| t.trim() == "off")));
-    tray.set_sounds(sounds.load(SeqCst));
+    let loudness = Arc::new(Choice::load(root.join("loudness.txt")));
+    let sounds = Arc::new(Switch::load(root.join("button_sounds.txt")));
+    tray.set_sounds(sounds.is_on());
+    window.set_sounds(sounds.is_on());
     tray.on_cycle_sleep({
         let window = window.as_weak();
         move || window.unwrap().invoke_cycle_sleep()
     });
     tray.on_sounds_changed({
-        let (tray, sounds) = (tray.as_weak(), sounds.clone());
+        let (window, tray, sounds) = (window.as_weak(), tray.as_weak(), sounds.clone());
         move || {
             let on = tray.unwrap().get_sounds();
-            sounds.store(on, SeqCst);
-            let _ = std::fs::write(&sounds_file, if on { "on" } else { "off" });
+            sounds.set(on);
+            window.unwrap().set_sounds(on);
         }
     });
+    let glow = Switch::load(root.join("lyrics_glow.txt"));
+    window.global::<Theme>().set_glow(glow.is_on());
+    window.on_toggle_glow({
+        let weak = window.as_weak();
+        move || {
+            glow.set(!glow.is_on());
+            weak.unwrap().global::<Theme>().set_glow(glow.is_on());
+        }
+    });
+    window.set_version(env!("CARGO_PKG_VERSION").into());
     let app = App {
         window: window.as_weak(),
         tray: tray.as_weak(),
@@ -194,7 +224,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }),
         history: Arc::default(),
         api: Arc::new(Api::new(root.clone())),
-        engine: Arc::new(Engine::new(&root, output.clone())),
+        engine: Arc::new(Engine::new(&root, output.clone(), loudness.clone())),
         state: Arc::default(),
         commands,
         queue: Arc::new(Mutex::new(Some(queue))),
@@ -218,6 +248,10 @@ fn main() -> Result<(), slint::PlatformError> {
         lyrics_of: Arc::default(),
         lyrics: Arc::new(lyrics::Finder::new()),
         output,
+        loudness,
+        updates: Arc::new(Switch::load(root.join("updates.txt"))),
+        update: Arc::default(),
+        library: Arc::default(),
         output_change: Arc::default(),
         chimes,
         sounds,
@@ -241,6 +275,7 @@ fn main() -> Result<(), slint::PlatformError> {
     app.connect_setup(&window);
     app.connect_library(&window);
     app.connect_player(&window);
+    app.connect_settings(&window);
     app.connect_tray(&window, &tray);
     let shown_again = app.clone();
     instance.on_second_start(move || shown_again.ui(reveal));
@@ -251,9 +286,10 @@ fn main() -> Result<(), slint::PlatformError> {
         app.start_player();
     }
     if app.api.has_sign_in() {
-        app.load_playlists();
+        app.load_library();
         app.open_list(Source::Liked);
     }
+    app.background(|app| app.keep_up_to_date());
     window.show()?;
     paint_backdrop(&window, false);
     dress_window(&window);
@@ -301,8 +337,16 @@ enum Source {
         id: String,
         title: String,
     },
-    /// The second value asks for more than the first results.
-    Search(String, bool),
+    Search(String, Kind),
+    /// The results that were opened last.
+    Recent,
+    Settings,
+}
+
+impl Source {
+    fn is_search(&self) -> bool {
+        matches!(self, Source::Search(..) | Source::Recent)
+    }
 }
 
 /// Whom the buttons and the bar at the bottom belong to.
@@ -364,11 +408,19 @@ struct App {
     lyrics: Arc<lyrics::Finder>,
     /// Where both players are heard.
     output: Arc<Choice>,
-    /// Held while the players move to another output.
+    /// How loud Spotify's songs are made, see `LOUDNESS`.
+    loudness: Arc<Choice>,
+    /// Pebble gets new versions by itself.
+    updates: Arc<Switch>,
+    /// The version that starts next time. Held while one is on its way.
+    update: Arc<Mutex<Option<String>>>,
+    /// The user's playlists, albums and artists.
+    library: Arc<Mutex<Vec<Item>>>,
+    /// Held while the players move to another output or start anew.
     output_change: Arc<Mutex<()>>,
     chimes: Sender<chime::Order>,
     /// The buttons make sounds.
-    sounds: Arc<AtomicBool>,
+    sounds: Arc<Switch>,
     /// When a song was last sent to Spotify on this computer that has not been
     /// heard yet, in Unix ms.
     spotify_start: Arc<AtomicU64>,
@@ -398,7 +450,7 @@ impl App {
     /// Makes the sound of a button. A hidden window makes none.
     fn chime(&self, sound: Sound) {
         let shown = self.window.upgrade().is_some_and(|w| w.get_shown());
-        if shown && self.sounds.load(SeqCst) {
+        if shown && self.sounds.is_on() {
             let volume = f32::from(self.current().volume) / 100.0;
             let _ = self.chimes.send(chime::Order::Play(sound, volume));
         }
@@ -503,7 +555,7 @@ impl App {
                 }
             });
             if signed_in {
-                app.load_playlists();
+                app.load_library();
                 app.open_list(Source::Liked);
             }
         });
@@ -516,6 +568,7 @@ impl App {
             latest.fetch_add(1, SeqCst);
         }
         self.history.lock().unwrap().clear();
+        self.library.lock().unwrap().clear();
         self.lyrics.forget();
         {
             let mut controls = self.controls.lock().unwrap();
@@ -616,6 +669,7 @@ impl App {
                     }
                     *app.upcoming.lock().unwrap() = upcoming;
                     app.show_queue(&Controls::Here);
+                    app.ask_hearts_ahead();
                 }
             },
         );
@@ -650,13 +704,33 @@ impl App {
         self.hopes.lock().unwrap().show(state, controls.clone(), now_ms())
     }
 
-    /// Shows what the user asked for before the player confirms it. Gives the
-    /// number of the turn, see `Hopes::is_current`.
-    fn hope(&self, hope: Hope) -> u64 {
+    /// Shows what the user asked for before the player confirms it, with the song
+    /// that will play then if that is known. Gives the number of the turn, see
+    /// `Hopes::is_current`.
+    fn hope(&self, hope: Hope, song: Option<Track>) -> u64 {
         let shown = self.current();
-        let turn = self.hopes.lock().unwrap().add(hope, &shown, now_ms());
+        let turn = self.hopes.lock().unwrap().add(hope, song, &shown, now_ms());
         self.refresh();
         turn
+    }
+
+    /// The song that most likely plays after the one in the window.
+    fn next_song(&self) -> Option<Track> {
+        let (list, state) = match self.controls() {
+            Controls::Here => (&self.upcoming, &self.state),
+            Controls::Files => (&self.file_upcoming, &self.file_state),
+            Controls::Remote(_) => return None,
+        };
+        let real = state.lock().unwrap().uri.clone();
+        let shown = self.current().uri;
+        let list = list.lock().unwrap();
+        let place = match list.iter().position(|u| u.track.uri == shown) {
+            // The player is not there yet, or has not told yet what comes after it.
+            Some(place) if shown != real || place == 0 => place + 1,
+            None if shown != real => return None,
+            _ => 0,
+        };
+        list.get(place).map(|u| u.track.clone())
     }
 
     fn give_up(&self) {
@@ -700,12 +774,19 @@ impl App {
 
     /// A media key was pressed.
     fn press(&self, key: Key) {
+        match key {
+            Key::Seek(to) => return self.command(Command::Seek(to)),
+            Key::Shuffle(on) => return self.command(Command::Shuffle(on)),
+            Key::Repeat(repeat) => return self.command(Command::Repeat(repeat)),
+            _ => {}
+        }
         self.ui(move |w| match key {
             Key::Play if !w.get_playing() => w.invoke_toggle_play(),
             Key::Pause if w.get_playing() => w.invoke_toggle_play(),
             Key::Play | Key::Pause => {}
             Key::Next => w.invoke_next(),
             Key::Previous => w.invoke_previous(),
+            Key::Seek(_) | Key::Shuffle(_) | Key::Repeat(_) => {}
         });
     }
 
@@ -752,6 +833,9 @@ impl App {
         let known = !state.uri.is_empty();
         shown.clone_from(&song);
         drop(shown);
+        if !open {
+            glow::forget();
+        }
         let note = if known { "Looking for lyrics..." } else { "Start a song to see its lyrics." };
         show_lyrics(window, Lyrics::default(), note);
         if open && known {
@@ -761,7 +845,8 @@ impl App {
 
     /// Does what the user asked for, and shows it at once.
     fn command(&self, command: Command) {
-        self.hope(Hope::Do(command.clone()));
+        let next = if command == Command::Next { self.next_song() } else { None };
+        self.hope(Hope::Do(command.clone()), next);
         if matches!(command, Command::Volume(_)) {
             self.volume_changes.fetch_add(1, SeqCst);
         }
@@ -842,7 +927,8 @@ impl App {
         }
         let volume = (self.window.unwrap().get_volume() * 100.0).round() as u8;
         let ticket = self.latest_play.fetch_add(1, SeqCst) + 1;
-        let turn = self.hope(Hope::Start(first.map(|i| tracks[i].uri.clone()).unwrap_or_default()));
+        let song = first.map(|i| tracks[i].clone());
+        let turn = self.hope(Hope::Start(song.as_ref().map(|t| t.uri.clone()).unwrap_or_default()), song);
         self.background(move |app| {
             if !app.silence_spotify() {
                 app.give_up();
@@ -888,10 +974,18 @@ impl App {
             app.chime(Sound::On);
             if window.get_list_kind() != ListKind::Queue || window.get_lyrics_open() || window.get_now_open() {
                 app.open_list(Source::Queue);
-            } else if window.get_can_go_back() {
-                app.go_back();
             } else {
-                app.open_list(Source::Liked);
+                app.close_list(&window);
+            }
+        });
+
+        let app = self.clone();
+        window.on_toggle_settings(move || {
+            let window = app.window.unwrap();
+            if window.get_list_kind() != ListKind::Settings || window.get_lyrics_open() || window.get_now_open() {
+                app.open_list(Source::Settings);
+            } else {
+                app.close_list(&window);
             }
         });
 
@@ -920,6 +1014,7 @@ impl App {
                         w.set_album_saved(!save);
                     }
                 });
+                app.load_library();
                 result
             });
         });
@@ -931,23 +1026,63 @@ impl App {
         window.on_open_playlist(move |index| {
             let Some(window) = app.window.upgrade() else { return };
             if let Some(entry) = window.get_playlists().row_data(index as usize) {
-                app.open_list(Source::Playlist {
-                    id: entry.id.into(),
-                    title: entry.name.into(),
-                    cover_url: entry.large_cover_url.into(),
+                let (id, title) = (entry.id.into(), entry.name.into());
+                app.open_list(match entry.kind {
+                    RowKind::Album => Source::Album { id, title },
+                    RowKind::Artist => Source::Artist { id, title },
+                    _ => Source::Playlist { id, title, cover_url: entry.large_cover_url.into() },
                 });
             }
         });
 
         let app = self.clone();
-        window.on_search(move |text, thorough| {
-            {
-                // What was typed on the way is not worth going back to.
-                let mut history = app.history.lock().unwrap();
-                history.pop_if(|last| matches!(last, Source::Search(..)));
-            }
-            app.open_list(Source::Search(text.into(), thorough));
+        window.on_show_library(move |kind| {
+            app.window.unwrap().set_library_kind(kind);
+            app.show_library();
         });
+
+        let app = self.clone();
+        window.on_search(move |text| {
+            let mut kind = Kind::All;
+            // What was typed on the way is not worth going back to.
+            if let Some(Source::Search(_, old)) = app.history.lock().unwrap().pop_if(|last| last.is_search()) {
+                kind = old;
+            }
+            app.open_list(Source::Search(text.trim().into(), kind));
+        });
+
+        let app = self.clone();
+        window.on_show_kind(move |kind| {
+            if let Some(Source::Search(_, shown)) = app.history.lock().unwrap().last_mut() {
+                *shown = kind.into();
+            }
+            app.show_list();
+        });
+
+        let app = self.clone();
+        window.on_search_again(move || {
+            let mut history = app.history.lock().unwrap();
+            if history.last() == Some(&Source::Recent) {
+                return;
+            }
+            if !app.api.recent().is_empty() {
+                history.pop_if(|last| last.is_search());
+                drop(history);
+                app.open_list(Source::Recent);
+            } else if history.last().is_some_and(Source::is_search) {
+                drop(history);
+                app.go_back();
+            }
+        });
+
+        let app = self.clone();
+        window.on_forget_recent(move || {
+            app.api.forget_recent();
+            app.close_list(&app.window.unwrap());
+        });
+
+        let weak = self.window.clone();
+        window.on_find(move |text| find_in_list(&weak.unwrap(), &text));
 
         let app = self.clone();
         window.on_go_back(move || app.go_back());
@@ -1006,36 +1141,34 @@ impl App {
         let app = self.clone();
         window.on_play_song(move |index| {
             let Some(window) = app.window.upgrade() else { return };
-            let songs = window.get_songs();
-            let Some(song) = songs.row_data(index as usize) else { return };
-            match song.kind {
-                RowKind::Song => {}
-                RowKind::Album => return app.open_album(song.album_id.into(), song.title.into(), String::new()),
-                RowKind::Artist => {
-                    return app.open_artist(Person { id: song.uri, name: song.title }, String::new());
-                }
-                RowKind::Heading => return,
+            let Some(song) = window.get_songs().row_data(index as usize) else { return };
+            app.remember(&window, &song);
+            match if song.kind == RowKind::Top { song.about } else { song.kind } {
+                RowKind::Song => app.play_row(&window, song),
+                RowKind::Album => app.open_album(song.album_id.into(), song.title.into(), String::new()),
+                RowKind::Artist => app.open_artist(Person { id: song.uri, name: song.title }, String::new()),
+                RowKind::Playlist => app.open_list(Source::Playlist {
+                    id: song.uri.into(),
+                    title: song.title.into(),
+                    cover_url: song.large_cover_url.into(),
+                }),
+                RowKind::Heading | RowKind::Section | RowKind::Top => {}
             }
-            if window.get_list_kind() == ListKind::Queue {
-                return app.jump(song.position as usize, song.uri.into());
-            }
+        });
+
+        let app = self.clone();
+        window.on_play_top(move |index| {
+            let Some(window) = app.window.upgrade() else { return };
+            let Some(song) = window.get_songs().row_data(index as usize) else { return };
+            app.remember(&window, &song);
+            let uri = match song.about {
+                RowKind::Album => format!("spotify:album:{}", song.album_id),
+                RowKind::Artist => format!("spotify:artist:{}", song.uri),
+                RowKind::Playlist => format!("spotify:playlist:{}", song.uri),
+                _ => return app.play_row(&window, song),
+            };
             app.chime(Sound::Play);
-            if window.get_list_kind() == ListKind::Files {
-                return app.play_files(Some(&song.uri), false);
-            }
-            let context = window.get_list_uri();
-            app.play(
-                // Spotify cannot start an artist at a certain song.
-                if context.is_empty() || window.get_list_kind() == ListKind::Artist {
-                    let after = songs.iter().skip(index as usize).filter(|s| s.kind == RowKind::Song);
-                    let uris = after.take(MAX_LOOSE_SONGS).map(|s| s.uri.into());
-                    Start::Tracks(uris.collect())
-                } else {
-                    Start::Context { uri: context.into(), position: Some(song.position as usize) }
-                },
-                song.uri.into(),
-                false,
-            );
+            app.play(Start::Context { uri, position: None }, None, false);
         });
 
         let app = self.clone();
@@ -1045,56 +1178,101 @@ impl App {
             if window.get_list_kind() == ListKind::Files {
                 return app.play_files(None, shuffle);
             }
-            let mut songs: Vec<Song> = window.get_songs().iter().filter(|s| s.kind == RowKind::Song).collect();
+            let mut songs = whole_list(&window);
+            songs.retain(|s| s.kind == RowKind::Song);
             if shuffle {
                 mix(&mut songs);
             }
             let context = window.get_list_uri();
             if context.is_empty() {
                 // Already mixed, so Spotify's own shuffle is not needed.
-                let uris: Vec<String> = songs.iter().take(MAX_LOOSE_SONGS).map(|s| s.uri.to_string()).collect();
-                let first = uris.first().cloned().unwrap_or_default();
-                app.play(Start::Tracks(uris), first, false);
+                let uris = songs.iter().take(MAX_LOOSE_SONGS).map(|s| s.uri.to_string()).collect();
+                app.play(Start::Tracks(uris), songs.first().map(track_of), false);
             } else {
                 // Without a first song Spotify did not list them, but it still plays them.
-                let artist = window.get_list_kind() == ListKind::Artist;
-                let position = songs.first().filter(|_| !artist).map(|song| song.position as usize);
-                let first = songs.first().filter(|_| !artist).map(|song| song.uri.to_string()).unwrap_or_default();
-                app.play(Start::Context { uri: context.into(), position }, first, shuffle);
+                let first = songs.first().filter(|_| window.get_list_kind() != ListKind::Artist);
+                let position = first.map(|song| song.position as usize);
+                app.play(Start::Context { uri: context.into(), position }, first.map(track_of), shuffle);
             }
         });
     }
 
-    fn load_playlists(&self) {
+    /// Plays the song of a row, and what comes after it.
+    fn play_row(&self, window: &MainWindow, song: Song) {
+        let kind = window.get_list_kind();
+        if kind == ListKind::Queue {
+            return self.jump(song.position as usize, track_of(&song));
+        }
+        self.chime(Sound::Play);
+        if kind == ListKind::Files {
+            return self.play_files(Some(&song.uri), false);
+        }
+        let context = window.get_list_uri();
+        let start = if kind == ListKind::Search {
+            Start::Tracks(self.api.found_with(&song.uri))
+        } else if context.is_empty() || kind == ListKind::Artist {
+            // Spotify cannot start an artist at a certain song.
+            let is_it = |s: &Song| (&s.uri, s.position) == (&song.uri, song.position);
+            let songs = whole_list(window).into_iter().filter(|s| s.kind == RowKind::Song);
+            let after = songs.skip_while(|s| !is_it(s));
+            Start::Tracks(after.take(MAX_LOOSE_SONGS).map(|s| s.uri.into()).collect())
+        } else {
+            Start::Context { uri: context.into(), position: Some(song.position as usize) }
+        };
+        self.play(start, Some(track_of(&song)), false);
+    }
+
+    /// A result of a search was opened.
+    fn remember(&self, window: &MainWindow, song: &Song) {
+        if window.get_list_kind() == ListKind::Search {
+            let address =
+                String::from(if song.album_id.is_empty() || !song.uri.is_empty() { &song.uri } else { &song.album_id });
+            self.background(move |app| app.api.remember(&address));
+        }
+    }
+
+    /// Goes back to where the user was before a page like the queue.
+    fn close_list(&self, window: &MainWindow) {
+        if window.get_can_go_back() {
+            self.go_back();
+        } else {
+            self.open_list(Source::Liked);
+        }
+    }
+
+    fn load_library(&self) {
         // Signing out, or in as somebody else, makes the answer useless.
-        let latest = self.latest_sign_in.clone();
-        let ticket = latest.load(SeqCst);
+        let ticket = self.latest_sign_in.load(SeqCst);
         self.background(move |app| {
-            let show = |playlists: Vec<Playlist>| {
-                let latest = latest.clone();
-                app.ui(move |w| {
-                    if latest.load(SeqCst) != ticket {
-                        return;
-                    }
-                    let entries = playlists
-                        .into_iter()
-                        .map(|p| PlaylistEntry {
-                            name: p.name.into(),
-                            id: p.id.into(),
-                            uri: p.uri.into(),
-                            cover_url: p.cover_url.into(),
-                            large_cover_url: p.large_cover_url.into(),
-                            editable: p.editable,
-                            ..Default::default()
-                        })
-                        .collect();
-                    replace_playlists(&w, entries);
-                    w.invoke_view_changed();
-                });
-            };
-            if let Err(e) = app.api.playlists(show) {
-                app.report(e);
+            let wanted = || app.latest_sign_in.load(SeqCst) == ticket;
+            let result = app.api.library(|rows| {
+                if wanted() {
+                    *app.library.lock().unwrap() = rows;
+                    app.show_library();
+                }
+            });
+            match result {
+                Ok(permitted) => app.ui(move |w| w.set_asks_again(!permitted)),
+                Err(e) if wanted() => app.report(e),
+                Err(_) => {}
             }
+        });
+    }
+
+    /// Shows the library, or one kind of it. What was played last comes first.
+    fn show_library(&self) {
+        let app = self.clone();
+        self.ui(move |w| {
+            let rows = app.api.sort_by_use(app.library.lock().unwrap().clone());
+            let wanted = match w.get_library_kind() {
+                1 => Some(RowKind::Playlist),
+                2 => Some(RowKind::Album),
+                3 => Some(RowKind::Artist),
+                _ => None,
+            };
+            let entries = rows.into_iter().map(PlaylistEntry::from).filter(|e| wanted.is_none_or(|k| e.kind == k));
+            replace_playlists(&w, entries.collect());
+            w.invoke_view_changed();
         });
     }
 
@@ -1132,13 +1310,14 @@ impl App {
             (source, history.len() > 1)
         };
         let typed = match &source {
-            Source::Search(text, _) => text.clone(),
-            _ => String::new(),
+            Source::Search(text, _) => Some(text.clone()),
+            Source::Recent => None,
+            _ => Some(String::new()),
         };
         self.ui(move |w| {
             w.set_can_go_back(can_go_back);
             // The user may already have typed on.
-            if typed.is_empty() || w.get_search_text().is_empty() {
+            if let Some(typed) = typed.filter(|t| t.is_empty() || w.get_search_text().is_empty()) {
                 w.set_search_text(typed.into());
             }
         });
@@ -1153,6 +1332,16 @@ impl App {
                 let ticket = self.begin_list(ListKind::Jar, "Pebble jar".into(), none(), none());
                 return self.end_list(ticket, Ok(()));
             }
+            Source::Settings => {
+                let ticket = self.begin_list(ListKind::Settings, "Settings".into(), none(), none());
+                return self.end_list(ticket, Ok(()));
+            }
+            Source::Recent => {
+                let ticket = self.begin_list(ListKind::Search, "Search".into(), none(), none());
+                self.when_open(ticket, |w| w.set_searched(false));
+                self.add_songs(ticket, self.api.recent(), true);
+                return self.end_list(ticket, Ok(()));
+            }
             Source::Albums => self.begin_list(ListKind::Albums, "Albums".into(), none(), none()),
             Source::Liked => self.begin_list(ListKind::Liked, "Liked songs".into(), none(), none()),
             Source::Playlist { id, title, cover_url } => {
@@ -1165,8 +1354,14 @@ impl App {
             Source::Artist { id, title } => {
                 self.begin_list(ListKind::Artist, title.clone(), format!("spotify:artist:{id}"), none())
             }
-            Source::Search(text, _) => {
-                self.begin_list(ListKind::Search, format!("Results for \"{text}\""), none(), none())
+            Source::Search(text, kind) => {
+                let ticket = self.begin_list(ListKind::Search, format!("Results for \"{text}\""), none(), none());
+                let kind = SearchKind::from(*kind);
+                self.when_open(ticket, move |w| {
+                    w.set_searched(true);
+                    w.set_search_kind(kind);
+                });
+                ticket
             }
         };
         self.background(move |app| {
@@ -1178,18 +1373,13 @@ impl App {
                 app.add_songs(ticket, rows, false)
             };
             let result = match &source {
-                Source::Files | Source::Queue | Source::Jar => Ok(()),
+                Source::Files | Source::Queue | Source::Jar | Source::Recent | Source::Settings => Ok(()),
                 Source::Albums => app.api.albums(page),
                 Source::Liked => app.api.tracks(None, songs),
                 Source::Playlist { id, .. } => app.api.tracks(Some(id), songs),
                 Source::Album { id, .. } => app.api.album(id, page),
                 Source::Artist { id, .. } => app.api.artist(id, page),
-                Source::Search(text, thorough) => app.api.search(text, *thorough, |rows| {
-                    let full = rows.iter().filter(|r| matches!(r, Item::Song(_))).count() == api::SEARCH_PAGE;
-                    let more = full && !thorough;
-                    app.when_open(ticket, move |w| w.set_more_found(more));
-                    app.add_songs(ticket, rows, false)
-                }),
+                Source::Search(text, kind) => app.api.search(text, *kind, |rows| app.add_songs(ticket, rows, false)),
             };
             app.end_list(ticket, result);
             if let Source::Album { id, .. } = &source {
@@ -1273,9 +1463,10 @@ impl App {
             shelves.push(shelf(ShelfKind::Queue, "Add to the queue"));
         }
         if !is_file {
-            let playlists = window.get_playlists();
-            let own = |p: &PlaylistEntry| p.editable;
-            if playlists.iter().any(|p| own(&p) && p.uri == window.get_list_uri()) {
+            let library = self.library.lock().unwrap();
+            let playlists = library.iter().filter_map(|row| if let Item::Playlist(p) = row { Some(p) } else { None });
+            let own = playlists.filter(|p| p.editable);
+            if own.clone().any(|p| window.get_list_uri() == p.uri) {
                 match copies_of(&window, &uri) {
                     0 => {}
                     1 => shelves.push(shelf(ShelfKind::Remove, "Remove from this playlist")),
@@ -1285,13 +1476,7 @@ impl App {
             shelves.push(shelf(ShelfKind::Heading, "Add to"));
             shelves.push(shelf(ShelfKind::Liked, "Liked songs"));
             shelves.push(shelf(ShelfKind::Create, "New playlist"));
-            let lists = playlists.iter().filter(own);
-            shelves.extend(lists.map(|p| Shelf {
-                kind: ShelfKind::Playlist,
-                id: p.id,
-                name: p.name,
-                ..Shelf::default()
-            }));
+            shelves.extend(own.map(|p| Shelf { id: p.id.as_str().into(), ..shelf(ShelfKind::Playlist, &p.name) }));
         }
         if shelves.is_empty() {
             return self.message("Play a file first, then others can follow it.".into());
@@ -1341,7 +1526,7 @@ impl App {
                 let name = String::from(title.unwrap_or_else(|| window.get_track_title()));
                 self.change_list(Sound::Added, format!("Made the playlist \"{name}\""), move |app| {
                     app.api.create_playlist(&name, &uri)?;
-                    app.load_playlists();
+                    app.load_library();
                     Ok(())
                 });
             }
@@ -1418,32 +1603,55 @@ impl App {
         });
     }
 
-    /// Asks once for every song that stays whether the user likes it.
+    /// Shows the heart of a new song. What Pebble does not know for sure it asks.
     fn follow_heart(&self, window: &MainWindow, state: &State) {
         let uri = if window.get_shown() && state.uri.starts_with("spotify:track:") { state.uri.as_str() } else { "" };
         let mut heart = self.heart.lock().unwrap();
         if heart.0 == uri {
             return;
         }
-        *heart = (uri.to_owned(), None);
+        let known = self.api.heart(uri);
+        let liked = known.map(|(liked, _)| liked);
+        *heart = (uri.to_owned(), liked);
         drop(heart);
-        window.set_heart_known(false);
-        window.set_liked(false);
-        if uri.is_empty() {
+        window.set_heart_known(liked.is_some());
+        window.set_liked(liked == Some(true));
+        if uri.is_empty() || matches!(known, Some((_, true))) {
             return;
         }
         let uri = uri.to_owned();
         self.background(move |app| {
             std::thread::sleep(HEART_DELAY);
-            let wanted = || *app.heart.lock().unwrap() == (uri.clone(), None);
-            if wanted() {
-                let liked = app.api.is_liked(&uri);
-                if wanted() {
-                    // Without an answer there is no heart.
-                    app.show_heart(&uri, liked.ok());
-                }
+            if app.heart.lock().unwrap().0 != uri {
+                return;
+            }
+            let next = app.upcoming_uris();
+            let uris: Vec<&str> = std::iter::once(&uri).chain(&next).map(String::as_str).collect();
+            // Without an answer there is no heart, or the one that was right before.
+            if app.api.ask_hearts(&uris).is_ok() {
+                app.show_heart(&uri, app.api.heart(&uri).map(|(liked, _)| liked));
             }
         });
+    }
+
+    /// The next songs from Spotify on this computer.
+    fn upcoming_uris(&self) -> Vec<String> {
+        let upcoming = self.upcoming.lock().unwrap();
+        let songs = upcoming.iter().map(|u| &u.track.uri).filter(|uri| uri.starts_with("spotify:track:"));
+        songs.cloned().collect()
+    }
+
+    /// Finds out about the hearts of the next songs, so that none has to wait.
+    fn ask_hearts_ahead(&self) {
+        let next = self.upcoming_uris();
+        let unsure = |uri: &String| !matches!(self.api.heart(uri), Some((_, true)));
+        if next.iter().take(HEARTS_AHEAD).any(unsure) {
+            self.background(move |app| {
+                let uris: Vec<&str> = next.iter().map(String::as_str).collect();
+                // Otherwise they are asked for when they play.
+                let _ = app.api.ask_hearts(&uris);
+            });
+        }
     }
 
     fn enqueue(&self, uri: String) {
@@ -1504,11 +1712,11 @@ impl App {
     }
 
     /// Goes on with one of the next songs, counted from 0.
-    fn jump(&self, to: usize, uri: String) {
+    fn jump(&self, to: usize, song: Track) {
         self.chime(Sound::Next);
         let controls = self.controls();
         if controls == Controls::Files {
-            self.hope(Hope::Start(uri));
+            self.hope(Hope::Start(song.uri.clone()), Some(song));
             let _ = self.orders.send(Order::Jump(to));
             return;
         }
@@ -1516,7 +1724,7 @@ impl App {
         if matches!(controls, Controls::Remote(_)) && to >= MAX_REMOTE_JUMP {
             return self.message("Spotify cannot jump that far on another device.".into());
         }
-        self.hope(Hope::Start(uri));
+        self.hope(Hope::Start(song.uri.clone()), Some(song));
         for _ in 0..=to {
             self.tell(Command::Next);
         }
@@ -1702,6 +1910,8 @@ impl App {
         let ticket = self.latest_list.fetch_add(1, SeqCst) + 1;
         self.ui(move |w| {
             // Search results stay until the new ones arrive, so typing does not flicker.
+            WHOLE.take();
+            w.set_find_text(SharedString::new());
             if kind != ListKind::Search {
                 replace_songs(&w, Vec::new());
             }
@@ -1716,7 +1926,6 @@ impl App {
             w.set_list_cover_url(cover_url.into());
             w.set_list_people(SharedString::new());
             w.set_list_year(SharedString::new());
-            w.set_more_found(false);
             w.set_unlisted(false);
             w.set_album_known(false);
             w.set_loading(true);
@@ -1741,7 +1950,16 @@ impl App {
             }
             let count = rows.iter().filter(|r| matches!(r, Item::Song(_))).count() as i32;
             let songs = rows.into_iter().map(Song::from);
-            if GALLERY.with_borrow_mut(|g| std::mem::take(&mut g.outdated)) || anew {
+            let anew = GALLERY.with_borrow_mut(|g| std::mem::take(&mut g.outdated)) || anew;
+            if let Some(mut all) = WHOLE.take() {
+                // Only some of them are shown.
+                if anew {
+                    all.clear();
+                }
+                all.extend(songs);
+                WHOLE.set(Some(all));
+                find_in_list(&w, &w.get_find_text());
+            } else if anew {
                 replace_songs(&w, songs.collect());
             } else if let Some(model) = w.get_songs().as_any().downcast_ref::<VecModel<Song>>() {
                 model.extend(songs);
@@ -1776,15 +1994,19 @@ impl App {
     }
 
     /// `first` is the song it starts with, if that is known.
-    fn play(&self, start: Start, first: String, shuffle: bool) {
+    fn play(&self, start: Start, first: Option<Track>, shuffle: bool) {
         let ticket = self.latest_play.fetch_add(1, SeqCst) + 1;
-        let turn = self.hope(Hope::Start(first));
+        let turn = self.hope(Hope::Start(first.as_ref().map(|t| t.uri.clone()).unwrap_or_default()), first);
         self.background(move |app| {
             if let Err(e) = app.play_now(ticket, turn, &start, shuffle) {
                 app.give_up();
-                app.report(e);
-            } else {
-                app.message(String::new());
+                return app.report(e);
+            }
+            app.message(String::new());
+            if let Start::Context { uri, .. } = &start {
+                // It moves to the top of the library.
+                app.api.note_played(uri);
+                app.show_library();
             }
         });
     }
@@ -1965,7 +2187,7 @@ impl App {
         });
     }
 
-    /// Soloist takes an output only when it starts.
+    /// Soloist takes an output and its loudness only when it starts.
     fn restart_player(&self) {
         let ticket = self.latest_play.load(SeqCst);
         let state = || self.state.lock().unwrap();
@@ -1997,7 +2219,7 @@ impl App {
         }
         let _ = self.commands.send(Command::Play);
         if !wait_until(SILENCE_LIMIT, || state().audible()) {
-            return self.message("The sound output changed. Start a song to go on.".into());
+            return self.message("The player started anew. Start a song to go on.".into());
         }
         let now = state().clone();
         if now.uri == before.uri && now.position_now(now_ms()).abs_diff(position) > 3000 {
@@ -2037,7 +2259,7 @@ impl App {
             if app.current().playing {
                 return app.command(Command::Pause);
             }
-            let turn = app.hope(Hope::Do(Command::Play));
+            let turn = app.hope(Hope::Do(Command::Play), None);
             app.background(move |app| {
                 if app.controls() == Controls::Here {
                     app.wake_player();
@@ -2109,7 +2331,7 @@ impl App {
 
         let app = self.clone();
         window.on_approached(move || {
-            if app.sounds.load(SeqCst) {
+            if app.sounds.is_on() {
                 let _ = app.chimes.send(chime::Order::GetReady);
             }
         });
@@ -2117,6 +2339,10 @@ impl App {
         window
             .global::<Painter>()
             .on_sing(|text, sung, bright, dim, light| light::paint(&text, sung, bright, dim, light));
+        let weak = self.window.clone();
+        window.global::<Painter>().on_glow(move |line, sung, color, width, height| {
+            glow::paint(&line, sung, color, width, height, weak.unwrap().window().scale_factor())
+        });
         window.global::<Painter>().on_jar(|_, fallen, glass, width| {
             JAR.with_borrow(|jar| {
                 let Some(jar) = jar else { return Image::default() };
@@ -2141,6 +2367,119 @@ impl App {
         });
     }
 
+    fn connect_settings(&self, window: &MainWindow) {
+        let place = self.loudness.get().and_then(|name| LOUDNESS.iter().position(|l| *l == name));
+        // Without a choice Soloist plays as loud as Spotify does.
+        window.set_loudness(place.unwrap_or(1) as i32);
+        let app = self.clone();
+        window.on_choose_loudness(move |place| {
+            let Some(name) = LOUDNESS.get(place as usize) else { return };
+            app.window.unwrap().set_loudness(place);
+            if let Err(e) = app.loudness.set(Some(name.to_string())) {
+                app.message(format!("Could not remember the loudness: {e}"));
+            }
+            app.background(|app| {
+                let _change = app.output_change.lock().unwrap();
+                if app.engine.has_other_loudness() {
+                    app.restart_player();
+                }
+            });
+        });
+
+        let app = self.clone();
+        window.on_toggle_sounds(move || {
+            app.sounds.set(!app.sounds.is_on());
+            app.window.unwrap().set_sounds(app.sounds.is_on());
+            app.tray.unwrap().set_sounds(app.sounds.is_on());
+            app.chime(Sound::On);
+        });
+
+        let app = self.clone();
+        window.on_sign_in_again(move || {
+            let window = app.window.unwrap();
+            window.set_message("Sign in once more, then Spotify tells Pebble the order of your library.".into());
+            window.set_client_id(app.api.client_id().into());
+            window.set_signed_in(true);
+            window.set_page(Page::SignIn);
+        });
+        let app = self.clone();
+        window.on_ask_sign_out(move || app.ask_sign_out());
+
+        window.set_updates(self.updates.is_on());
+        let app = self.clone();
+        window.on_toggle_updates(move || {
+            app.updates.set(!app.updates.is_on());
+            app.window.unwrap().set_updates(app.updates.is_on());
+            if app.updates.is_on() {
+                app.background(|app| app.look_for_update(false));
+            }
+        });
+        let app = self.clone();
+        window.on_update_now(move || {
+            if app.window.unwrap().get_newer().is_empty() {
+                app.background(|app| app.look_for_update(true));
+            } else {
+                app.restart();
+            }
+        });
+    }
+
+    fn ask_sign_out(&self) {
+        let window = self.window.unwrap();
+        if self.api.has_sign_in() {
+            window.set_message(SharedString::new());
+            window.set_page(Page::SignOut);
+        }
+        reveal(window);
+    }
+
+    /// Looks for new versions as long as Pebble runs.
+    fn keep_up_to_date(&self) {
+        std::thread::sleep(UPDATE_DELAY);
+        loop {
+            if self.updates.is_on() {
+                self.look_for_update(false);
+            }
+            std::thread::sleep(UPDATE_PAUSE);
+        }
+    }
+
+    /// Gets a new version if there is one. It runs from the next start on.
+    /// `asked`: the user waits for the answer.
+    fn look_for_update(&self, asked: bool) {
+        let note = |text: String| self.ui(move |w| w.set_update_note(text.into()));
+        let mut update = self.update.lock().unwrap();
+        if asked {
+            note("Looking...".into());
+        }
+        let have = update.as_deref().unwrap_or(env!("CARGO_PKG_VERSION"));
+        match update::fetch(have, || note("Downloading a new version...".into())) {
+            Ok(Some(version)) => {
+                *update = Some(version.clone());
+                let tray = self.tray.clone();
+                self.ui(move |w| {
+                    w.set_update_note("It starts with the next start of Pebble, or now".into());
+                    w.set_newer(version.as_str().into());
+                    if let Some(tray) = tray.upgrade() {
+                        tray.set_newer(version.into());
+                    }
+                });
+            }
+            Ok(None) => note("You have the newest version".into()),
+            // Without internet there is nothing new; nobody has to hear about it.
+            Err(e) => note(if asked { e } else { String::new() }),
+        }
+    }
+
+    /// Ends Pebble and starts what is in its place now.
+    fn restart(&self) {
+        let started = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg(RESTARTED).spawn());
+        match started {
+            Ok(_) => _ = slint::quit_event_loop(),
+            Err(e) => self.message(format!("Could not start Pebble anew: {e}")),
+        }
+    }
+
     fn connect_tray(&self, window: &MainWindow, tray: &Tray) {
         let weak = self.window.clone();
         tray.on_open(move || reveal(weak.unwrap()));
@@ -2149,13 +2488,13 @@ impl App {
         let weak = self.window.clone();
         tray.on_next(move || weak.unwrap().invoke_next());
         let app = self.clone();
-        tray.on_sign_out(move || {
-            let window = app.window.unwrap();
-            if app.api.has_sign_in() {
-                window.set_message(SharedString::new());
-                window.set_page(Page::SignOut);
-            }
-            reveal(window);
+        tray.on_sign_out(move || app.ask_sign_out());
+        let app = self.clone();
+        tray.on_restart(move || app.restart());
+        let app = self.clone();
+        tray.on_open_settings(move || {
+            app.open_list(Source::Settings);
+            reveal(app.window.unwrap());
         });
         tray.on_quit(|| {
             let _ = slint::quit_event_loop();
@@ -2386,6 +2725,7 @@ fn show_lists(window: &MainWindow) {
 
 trait HasCover: Clone + 'static {
     fn url(&self) -> &str;
+    fn row(&self) -> RowKind;
     fn has_cover(&self) -> bool;
     fn set(&mut self, cover: Option<Image>);
 }
@@ -2395,6 +2735,9 @@ macro_rules! has_cover {
         impl HasCover for $row {
             fn url(&self) -> &str {
                 &self.cover_url
+            }
+            fn row(&self) -> RowKind {
+                self.kind
             }
             fn has_cover(&self) -> bool {
                 self.has_cover
@@ -2440,12 +2783,156 @@ impl From<Item> for Song {
                 cover_url: cover_url.into(),
                 ..Default::default()
             },
-            // Playlists have a list of their own.
-            Item::Playlist(Playlist { name: title, .. }) | Item::Heading(title) => {
-                Song { kind: RowKind::Heading, title: title.into(), ..Default::default() }
+            Item::Playlist(p) => Song {
+                kind: RowKind::Playlist,
+                artist: made_by(&p).into(),
+                title: p.name.into(),
+                uri: p.id.into(),
+                cover_url: p.cover_url.into(),
+                large_cover_url: p.large_cover_url.into(),
+                ..Default::default()
+            },
+            Item::Heading(title) => Song { kind: RowKind::Heading, title: title.into(), ..Default::default() },
+            Item::Section(kind) => {
+                let title = match kind {
+                    Kind::All | Kind::Songs => "Songs",
+                    Kind::Artists => "Artists",
+                    Kind::Albums => "Albums",
+                    Kind::Playlists => "Playlists",
+                };
+                Song { kind: RowKind::Section, title: title.into(), section: kind.into(), ..Default::default() }
+            }
+            Item::Top(item, cover_url) => {
+                let song = Song::from(*item);
+                let is_song = song.kind == RowKind::Song;
+                Song {
+                    kind: RowKind::Top,
+                    about: song.kind,
+                    artist: if is_song { format!("Song \u{b7} {}", song.artist).into() } else { song.artist },
+                    cover_url: if cover_url.is_empty() { song.cover_url } else { cover_url.into() },
+                    ..song
+                }
             }
         }
     }
+}
+
+impl From<Item> for PlaylistEntry {
+    fn from(item: Item) -> Self {
+        let uri = item.uri().into();
+        match item {
+            Item::Playlist(p) => PlaylistEntry {
+                kind: RowKind::Playlist,
+                details: made_by(&p).into(),
+                name: p.name.into(),
+                id: p.id.into(),
+                uri,
+                cover_url: p.cover_url.into(),
+                large_cover_url: p.large_cover_url.into(),
+                editable: p.editable,
+                ..Default::default()
+            },
+            // Albums and artists look like they do in a list of results.
+            other => {
+                let row = Song::from(other);
+                PlaylistEntry {
+                    kind: row.kind,
+                    name: row.title,
+                    details: row.artist,
+                    id: if row.kind == RowKind::Album { row.album_id } else { row.uri },
+                    uri,
+                    cover_url: row.cover_url,
+                    ..Default::default()
+                }
+            }
+        }
+    }
+}
+
+fn made_by(playlist: &Playlist) -> String {
+    if playlist.by.is_empty() {
+        "Playlist".into()
+    } else {
+        format!("Playlist \u{b7} {}", playlist.by)
+    }
+}
+
+impl From<Kind> for SearchKind {
+    fn from(kind: Kind) -> Self {
+        match kind {
+            Kind::All => SearchKind::All,
+            Kind::Songs => SearchKind::Songs,
+            Kind::Artists => SearchKind::Artists,
+            Kind::Albums => SearchKind::Albums,
+            Kind::Playlists => SearchKind::Playlists,
+        }
+    }
+}
+
+impl From<SearchKind> for Kind {
+    fn from(kind: SearchKind) -> Self {
+        match kind {
+            SearchKind::All => Kind::All,
+            SearchKind::Songs => Kind::Songs,
+            SearchKind::Artists => Kind::Artists,
+            SearchKind::Albums => Kind::Albums,
+            SearchKind::Playlists => Kind::Playlists,
+        }
+    }
+}
+
+/// What a row says about its song.
+fn track_of(song: &Song) -> Track {
+    let artists = api::unpack(&song.people);
+    Track {
+        title: song.title.to_string(),
+        artist: if artists.is_empty() { song.artist.to_string() } else { api::names(&artists) },
+        artists,
+        album: song.album.to_string(),
+        album_id: song.album_id.to_string(),
+        uri: song.uri.to_string(),
+        duration_ms: milliseconds(&song.length),
+        position: song.position as usize,
+        cover_url: song.cover_url.to_string(),
+    }
+}
+
+thread_local! {
+    /// All songs of the list while only some of them are shown.
+    static WHOLE: RefCell<Option<Vec<Song>>> = const { RefCell::new(None) };
+}
+
+fn whole_list(window: &MainWindow) -> Vec<Song> {
+    WHOLE.with_borrow(Clone::clone).unwrap_or_else(|| window.get_songs().iter().collect())
+}
+
+/// Shows only the songs with all of these words, or all of them again.
+fn find_in_list(window: &MainWindow, text: &str) {
+    let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
+    if words.is_empty() {
+        if let Some(all) = WHOLE.take() {
+            replace_songs(window, all);
+            window.invoke_view_changed();
+        }
+        return;
+    }
+    let first = WHOLE.with_borrow(Option::is_none);
+    let all = whole_list(window);
+    let fits = |song: &Song| {
+        let about = format!("{} {} {}", song.title, song.artist, song.album).to_lowercase();
+        words.iter().all(|word| about.contains(word))
+    };
+    let found = all.iter().filter(|s| fits(s)).cloned().collect();
+    if first {
+        // Rows out of sight hold no covers.
+        let bare = |song: Song| Song { cover: Image::default(), has_cover: false, ..song };
+        WHOLE.set(Some(all.into_iter().map(bare).collect()));
+        replace_songs(window, found);
+    } else {
+        // The list stays where it is while the user types on.
+        set_songs(window, found);
+    }
+    window.invoke_view_changed();
 }
 
 fn copies_of(window: &MainWindow, uri: &str) -> usize {
@@ -2488,6 +2975,15 @@ fn show_upcoming(window: &MainWindow, upcoming: Vec<Upcoming>) {
 }
 
 fn remove_song(window: &MainWindow, uri: &str) {
+    WHOLE.with_borrow_mut(|all| {
+        let Some(all) = all else { return };
+        let mut gone = 0;
+        all.retain_mut(|song| {
+            song.position -= gone;
+            gone += i32::from(song.uri == uri);
+            song.uri != uri
+        });
+    });
     let songs = window.get_songs();
     let Some(model) = songs.as_any().downcast_ref::<VecModel<Song>>() else { return };
     // A playlist can hold a song more than once, and Spotify takes out them all.
@@ -2512,20 +3008,35 @@ fn remove_song(window: &MainWindow, uri: &str) {
 }
 
 fn replace_songs(window: &MainWindow, songs: Vec<Song>) {
+    set_songs(window, songs);
+    window.set_list_number(window.get_list_number().wrapping_add(1));
+}
+
+fn set_songs(window: &MainWindow, songs: Vec<Song>) {
     let count = songs.iter().filter(|s| s.kind == RowKind::Song).count() as i32;
     if let Some(model) = window.get_songs().as_any().downcast_ref::<VecModel<Song>>() {
         model.set_vec(songs);
     }
     window.set_songs_total(count);
     GALLERY.with_borrow_mut(|g| g.songs = 0..0);
-    window.set_list_number(window.get_list_number().wrapping_add(1));
 }
 
-fn replace_playlists(window: &MainWindow, entries: Vec<PlaylistEntry>) {
-    if let Some(model) = window.get_playlists().as_any().downcast_ref::<VecModel<PlaylistEntry>>() {
-        model.set_vec(entries);
+fn replace_playlists(window: &MainWindow, mut entries: Vec<PlaylistEntry>) {
+    let playlists = window.get_playlists();
+    let Some(model) = playlists.as_any().downcast_ref::<VecModel<PlaylistEntry>>() else { return };
+    // Covers that are there already do not vanish.
+    for old in model.iter().filter(|p| p.has_cover) {
+        if let Some(new) = entries.iter_mut().find(|p| p.uri == old.uri && p.cover_url == old.cover_url) {
+            new.cover = old.cover;
+            new.has_cover = true;
+        }
     }
-    GALLERY.with_borrow_mut(|g| g.playlists = 0..0);
+    if model.iter().ne(entries.iter().cloned()) {
+        let rows = 0..entries.len();
+        model.set_vec(entries);
+        // Any of them may hold a cover now.
+        GALLERY.with_borrow_mut(|g| g.playlists = rows);
+    }
 }
 
 /// Gives the rows on screen their covers, takes them from all others and asks
@@ -2588,6 +3099,8 @@ fn fill_rows<T: HasCover>(
     let mut missing = Vec::new();
     for index in rows {
         let Some(mut row) = model.row_data(index).filter(|r| !r.has_cover() && !r.url().is_empty()) else { continue };
+        let large = row.row() == RowKind::Top;
+        let size = if large { (size as f32 * TOP_COVER / ROW_COVER).round() as u32 } else { size };
         let cover = Cover { url: row.url().to_owned(), size };
         match cache.get(&cover) {
             Some(Some(image)) => {
@@ -2659,6 +3172,8 @@ fn show(window: &MainWindow, state: &State) {
     });
     window.set_volume(state.volume as f32 / 100.0);
     window.set_total(clock(state.duration_ms).into());
+    window.set_total_time(state.duration_ms as f32);
+    window.set_quality(state.quality.as_str().into());
     show_position(window, state);
 }
 
@@ -2714,6 +3229,12 @@ fn clock(ms: u64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
+/// The other way around.
+fn milliseconds(clock: &str) -> u64 {
+    let numbers = clock.split(':').map(|n| n.parse::<u64>().unwrap_or(0));
+    numbers.fold(0, |all, n| all * 60 + n) * 1000
+}
+
 fn song_link(uri: &str) -> Option<String> {
     let id = uri.strip_prefix("spotify:track:")?;
     let plain = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric());
@@ -2723,13 +3244,17 @@ fn song_link(uri: &str) -> Option<String> {
 /// Follows the current song: its cover, and the background made from it.
 fn load_current_cover(queue: Receiver<String>, app: &App) {
     let agent = covers::agent();
+    let fetch = |cover: &Cover| if cover.url.is_empty() { None } else { covers::fetch(&agent, cover) };
+    // The cover of the next song, so that skipping to it shows it at once.
+    let mut ahead: Option<(String, _)> = None;
     while let Ok(mut url) = queue.recv() {
         // Skipping quickly through songs: only the newest cover matters.
         while let Ok(newer) = queue.try_recv() {
             url = newer;
         }
         let cover = Cover { url, size: COVER_SIZE };
-        let pixels = if cover.url.is_empty() { None } else { covers::fetch(&agent, &cover) };
+        let ready = ahead.take_if(|(url, _)| *url == cover.url);
+        let pixels = ready.map_or_else(|| fetch(&cover), |(_, pixels)| pixels);
         let backdrop = pixels.as_ref().map(glass::Backdrop::new).unwrap_or_default();
         let packed = pixels.as_ref().and_then(media::pack);
         app.ui(move |window| {
@@ -2746,6 +3271,13 @@ fn load_current_cover(queue: Receiver<String>, app: &App) {
             window.set_cover(pixels.map(Image::from_rgb8).unwrap_or_default());
             window.invoke_freshen_cover();
         });
+        if let Some(next) = app.next_song() {
+            let url = api::cover_of_size(&next.cover_url, api::Size::Middle);
+            if ahead.as_ref().is_none_or(|(known, _)| *known != url) {
+                let pixels = fetch(&Cover { url: url.clone(), size: COVER_SIZE });
+                ahead = pixels.map(|pixels| (url, Some(pixels)));
+            }
+        }
     }
 }
 
@@ -2804,13 +3336,14 @@ fn load_lyrics(queue: Receiver<State>, app: &App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{around, clock, mix, song_link};
+    use super::{around, clock, milliseconds, mix, song_link};
 
     #[test]
     fn formats_times() {
         assert_eq!(clock(0), "0:00");
         assert_eq!(clock(65_999), "1:05");
         assert_eq!(clock(3_600_000), "60:00");
+        assert_eq!((milliseconds("1:05"), milliseconds("60:00"), milliseconds("")), (65_000, 3_600_000, 0));
     }
 
     #[test]

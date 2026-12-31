@@ -5,7 +5,7 @@ use crate::remote::Device;
 use crate::soloist::{now_ms, Command, Repeat, State, Upcoming, QUEUE_LIMIT};
 use crate::store::{Saved, Store};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{mpsc, Mutex};
@@ -20,11 +20,18 @@ const LONGEST_WAIT: u64 = 15;
 /// No wait is taken seriously that is longer than this many seconds.
 const LONGEST_BLOCK: u64 = 7 * 24 * 3600;
 /// Spotify allows ten search results per request for personal apps.
-pub const SEARCH_PAGE: usize = 10;
+const SEARCH_PAGE: usize = 10;
+/// How many of them there are when the user wants only songs, or only albums.
 const SEARCH_PAGES: usize = 3;
 const LIST_PAGE: usize = 50;
-/// Artists and albums shown above the songs that were found.
-const SEARCH_EXTRAS: usize = 2;
+/// How many songs, artists, albums and playlists show up while all of them do.
+const SEARCH_SHARES: [usize; 4] = [5, 3, 4, 4];
+/// An artist who made so many of the songs that were found is the best result.
+const FAMOUS: usize = 3;
+/// How many of the results that were opened Pebble remembers.
+const RECENT: usize = 20;
+/// Spotify tells for so many songs at once whether the user likes them.
+const HEARTS: usize = 40;
 /// Spotify lists ten releases of an artist per request; the newest come first.
 const RELEASE_PAGE: usize = 10;
 const RELEASE_PAGES: usize = 5;
@@ -43,6 +50,10 @@ const PROOF: usize = 10;
 const RESTARTS: usize = 2;
 /// How many searches are remembered until Pebble ends.
 const SEARCHES: usize = 20;
+/// How many lists Pebble remembers the last time of.
+const PLAYED: usize = 300;
+/// The saved list of followed artists.
+const FOLLOWED: &str = "followed";
 /// Smallest widths that still look sharp in a list and above a list.
 const SMALL_COVER: u64 = 60;
 const LARGE_COVER: u64 = 200;
@@ -99,6 +110,21 @@ pub struct Album {
     pub details: String,
 }
 
+/// What a search shall find.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kind {
+    #[default]
+    All,
+    Songs,
+    Artists,
+    Albums,
+    Playlists,
+}
+
+/// The kinds in the order they are shown, with Spotify's names for them.
+const KINDS: [(Kind, &str); 4] =
+    [(Kind::Songs, "track"), (Kind::Artists, "artist"), (Kind::Albums, "album"), (Kind::Playlists, "playlist")];
+
 /// One row of a list.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
@@ -107,6 +133,10 @@ pub enum Item {
     Artist(Artist, String),
     Heading(String),
     Playlist(Playlist),
+    /// The best result of a search, with a larger cover.
+    Top(Box<Item>, String),
+    /// Stands above the results of one kind.
+    Section(Kind),
 }
 
 impl Item {
@@ -116,6 +146,46 @@ impl Item {
             _ => None,
         }
     }
+
+    /// Its whole address at Spotify.
+    pub fn uri(&self) -> String {
+        match self {
+            Item::Album(album) => format!("spotify:album:{}", album.id),
+            Item::Artist(artist, _) => format!("spotify:artist:{}", artist.id),
+            Item::Playlist(playlist) => format!("spotify:playlist:{}", playlist.id),
+            other => other.address().to_owned(),
+        }
+    }
+
+    /// What tells it apart from all others.
+    fn address(&self) -> &str {
+        match self {
+            Item::Song(track) => &track.uri,
+            Item::Album(album) => &album.id,
+            Item::Artist(artist, _) => &artist.id,
+            Item::Playlist(playlist) => &playlist.id,
+            Item::Heading(_) | Item::Top(..) | Item::Section(_) => "",
+        }
+    }
+}
+
+/// What a search found so far.
+#[derive(Clone)]
+struct Found {
+    text: String,
+    /// The first page of every kind, as it is shown together.
+    all: Vec<Item>,
+    /// The results of each of the KINDS, and whether there are no more.
+    parts: [(Vec<Item>, bool); 4],
+}
+
+/// Whether the user likes songs and albums, as far as Pebble knows.
+#[derive(Default)]
+struct Hearts {
+    /// The IDs of all liked songs, once their list is complete.
+    saved: Option<HashSet<Box<str>>>,
+    /// What Spotify said about some of them, and when, or what the user changed.
+    answers: HashMap<String, (bool, Instant)>,
 }
 
 /// What is written above the songs of an album or artist.
@@ -150,6 +220,8 @@ pub struct Playlist {
     pub large_cover_url: String,
     /// The user may add songs to it.
     pub editable: bool,
+    /// Who made it.
+    pub by: String,
 }
 
 pub enum Start {
@@ -224,7 +296,11 @@ pub struct Api {
     blocked: Mutex<BTreeMap<String, u64>>,
     blocked_file: PathBuf,
     next_page: Mutex<Instant>,
-    searches: Mutex<Vec<(String, bool, Vec<Item>)>>,
+    searches: Mutex<Vec<Found>>,
+    hearts: Mutex<Hearts>,
+    /// When the user last played which list, in Unix seconds.
+    played: Mutex<BTreeMap<String, u64>>,
+    played_file: PathBuf,
     /// Where Spotify knows this computer's player.
     here: Mutex<Option<String>>,
     /// Counts the changes Pebble made to saved lists. Holding it keeps them
@@ -257,10 +333,13 @@ impl Api {
             client_id: Mutex::new(client_id),
             tokens: Mutex::new(None),
             store: Store::new(folder.join("lists")),
-            blocked: Mutex::new(read_blocked(&folder.join("limits.json"))),
+            blocked: Mutex::new(read_times(&folder.join("limits.json"))),
             blocked_file: folder.join("limits.json"),
+            played: Mutex::new(read_times(&folder.join("played.json"))),
+            played_file: folder.join("played.json"),
             next_page: Mutex::new(Instant::now()),
             searches: Mutex::default(),
+            hearts: Mutex::default(),
             here: Mutex::default(),
             edits: Mutex::default(),
             no_top_tracks: AtomicBool::new(false),
@@ -306,7 +385,10 @@ impl Api {
 
     fn forget_lists(&self) -> Result<(), String> {
         self.searches.lock().unwrap().clear();
+        *self.hearts.lock().unwrap() = Hearts::default();
         *self.here.lock().unwrap() = None;
+        self.played.lock().unwrap().clear();
+        let _ = std::fs::remove_file(&self.played_file);
         self.store.forget()
     }
 
@@ -494,6 +576,104 @@ impl Api {
         Ok(())
     }
 
+    /// The user's playlists, albums and artists, sorted like Spotify does it:
+    /// what was played last comes first. Hands over what is saved, then what
+    /// Spotify says. False if this sign-in is too old for Spotify to tell all.
+    pub fn library(&self, mut show: impl FnMut(Vec<Item>)) -> Result<bool, ApiError> {
+        let saved = |name: &str| self.store.read(name).map(|list| list.rows).unwrap_or_default();
+        let mut parts = ["playlists", "albums", FOLLOWED].map(saved);
+        let mut shown = Vec::new();
+        let mut update = |parts: &[Vec<Item>; 3]| {
+            let rows = self.sort_by_use(parts.concat());
+            if rows != shown {
+                shown.clone_from(&rows);
+                show(rows);
+            }
+        };
+        update(&parts);
+        let mut permitted = true;
+        let mut allowed = |result: Result<(), ApiError>| {
+            permitted &= !matches!(result, Err(ApiError::NotPermitted));
+            result.is_ok()
+        };
+        if allowed(self.look_up_played()) {
+            update(&parts);
+        }
+        self.playlists(|rows| parts[0] = rows.into_iter().map(Item::Playlist).collect())?;
+        update(&parts);
+        // Without an answer about the others the saved ones stay.
+        let mut albums = Vec::new();
+        let add = |_, rows| {
+            albums.extend(rows);
+            true
+        };
+        if self.albums(add).is_ok() {
+            parts[1] = albums;
+        }
+        let mut artists = Vec::new();
+        let add = |_, rows| {
+            artists.extend(rows);
+            true
+        };
+        if allowed(self.followed(add)) {
+            parts[2] = artists;
+        }
+        update(&parts);
+        Ok(permitted)
+    }
+
+    /// What was played last comes first, everything else stays in its order.
+    pub fn sort_by_use(&self, mut rows: Vec<Item>) -> Vec<Item> {
+        let played = self.played.lock().unwrap();
+        rows.sort_by_cached_key(|row| std::cmp::Reverse(played.get(&row.uri()).copied().unwrap_or(0)));
+        rows
+    }
+
+    /// Remembers that a playlist, an album or an artist was started.
+    pub fn note_played(&self, uri: &str) {
+        self.add_played([(uri.to_owned(), now_ms() / 1000)]);
+    }
+
+    fn add_played(&self, new: impl IntoIterator<Item = (String, u64)>) {
+        let mut played = self.played.lock().unwrap();
+        let before = played.clone();
+        for (uri, at) in new {
+            let last = played.entry(uri).or_default();
+            *last = at.max(*last);
+        }
+        while played.len() > PLAYED {
+            let oldest = played.iter().min_by_key(|(_, at)| **at).map(|(uri, _)| uri.clone());
+            oldest.map(|uri| played.remove(&uri));
+        }
+        if *played != before {
+            let _ = std::fs::write(&self.played_file, json!(*played).to_string());
+        }
+    }
+
+    /// Asks Spotify what was played last, on any device.
+    fn look_up_played(&self) -> Result<(), ApiError> {
+        let reply = self.call(&format!("{API}me/player/recently-played"), &[("limit", "50")], None)?;
+        self.add_played(list(&reply["items"]).filter_map(|item| {
+            Some((item["context"]["uri"].as_str()?.to_owned(), unix_seconds(item["played_at"].as_str()?)?))
+        }));
+        Ok(())
+    }
+
+    /// The artists the user follows.
+    fn followed(&self, show: impl FnMut(Option<Header>, Vec<Item>) -> bool) -> Result<(), ApiError> {
+        let fresh = |name: &str| self.is_fresh(name, LIKED_FRESH);
+        self.page(FOLLOWED.to_owned(), fresh, show, |on_page| {
+            let limit = LIST_PAGE.to_string();
+            let mut page = self.call(&format!("{API}me/following"), &[("type", "artist"), ("limit", &limit)], None)?;
+            loop {
+                let artists = &page["artists"];
+                let wanted = on_page(None, list(&artists["items"]).filter_map(parse_artist).collect());
+                let Some(next) = artists["next"].as_str().map(str::to_owned).filter(|_| wanted) else { return Ok(()) };
+                page = self.call(&next, &[], None)?;
+            }
+        })
+    }
+
     fn is_fresh(&self, name: &str, limit: Duration) -> bool {
         self.store.checked(name).is_some_and(|age| age < limit)
     }
@@ -513,6 +693,9 @@ impl Api {
         let age = self.store.age();
         let old = self.store.read(&name);
         if let Some(old) = &old {
+            if playlist.is_none() {
+                self.know_liked(old);
+            }
             if !show(old.rows.clone(), true) || (old.complete() && self.is_fresh(&name, LIST_FRESH)) {
                 return Ok(());
             }
@@ -546,6 +729,9 @@ impl Api {
         };
         if better && (new.total > 0 || result.is_ok()) {
             self.store.write(&name, age, &new);
+            if playlist.is_none() && self.store.age() == age {
+                self.know_liked(&new);
+            }
         }
         if *changes != edits {
             // This may or may not contain what the user just added or removed.
@@ -637,50 +823,95 @@ impl Api {
         Ok(())
     }
 
-    /// Asks for more results only when `thorough`, to go easy on Spotify's
-    /// request limit while the user is still typing.
-    pub fn search(
-        &self,
-        text: &str,
-        thorough: bool,
-        mut on_page: impl FnMut(Vec<Item>) -> bool,
-    ) -> Result<(), ApiError> {
-        let known = |(old, all, _): &(String, bool, Vec<Item>)| old == text && *all == thorough;
-        let found = self.searches.lock().unwrap().iter().find(|s| known(s)).map(|(_, _, rows)| rows.clone());
-        if let Some(rows) = found {
-            on_page(rows);
+    /// Finds songs, artists, albums and playlists with one request. More of one
+    /// kind come only when the user asks for that kind.
+    pub fn search(&self, text: &str, kind: Kind, mut on_page: impl FnMut(Vec<Item>) -> bool) -> Result<(), ApiError> {
+        let age = self.store.age();
+        let me = self.store.owner().unwrap_or_default();
+        let ask = |kinds: &str, offset: usize| {
+            let (limit, offset) = (SEARCH_PAGE.to_string(), offset.to_string());
+            let query = [("q", text), ("type", kinds), ("limit", &limit), ("offset", &offset)];
+            self.call(&format!("{API}search"), &query, None)
+        };
+        let known = self.searches.lock().unwrap().iter().find(|f| f.text == text).cloned();
+        let found = match known {
+            Some(found) => found,
+            None => {
+                let found = Found::new(text, &ask(&KINDS.map(|(_, name)| name).join(","), 0)?, &me);
+                let mut searches = self.searches.lock().unwrap();
+                if self.store.age() == age {
+                    searches.truncate(SEARCHES - 1);
+                    searches.insert(0, found.clone());
+                }
+                found
+            }
+        };
+        let Some(part) = KINDS.iter().position(|(k, _)| *k == kind) else {
+            on_page(found.all);
+            return Ok(());
+        };
+        let (mut rows, mut complete) = found.parts[part].clone();
+        if !on_page(rows.clone()) || complete {
             return Ok(());
         }
-        let age = self.store.age();
-        let mut all = Vec::new();
-        for page in 0..if thorough { SEARCH_PAGES } else { 1 } {
-            let offset = page * SEARCH_PAGE;
-            let kinds = if page == 0 { "track,artist,album" } else { "track" };
-            let reply = self.call(
-                &format!("{API}search"),
-                &[("q", text), ("type", kinds), ("limit", &SEARCH_PAGE.to_string()), ("offset", &offset.to_string())],
-                None,
-            )?;
-            let items = reply["tracks"]["items"].as_array().map(Vec::as_slice).unwrap_or_default();
-            let mut rows: Vec<_> =
-                list(&reply["artists"]["items"]).filter_map(parse_artist).take(SEARCH_EXTRAS).collect();
-            let albums = list(&reply["albums"]["items"]).filter_map(|a| parse_album(a, true));
-            rows.extend(albums.take(SEARCH_EXTRAS).map(Item::Album));
-            rows.extend(items.iter().enumerate().filter_map(|(i, t)| parse_track(t, offset + i)).map(Item::Song));
-            all.extend(rows.iter().cloned());
-            if !on_page(rows) {
+        for page in 1..SEARCH_PAGES {
+            let reply = ask(KINDS[part].1, page * SEARCH_PAGE)?;
+            let (more, last) = results(&reply, part, page * SEARCH_PAGE, &me);
+            // Results move a little between two pages.
+            let more: Vec<_> = more.into_iter().filter(|m| rows.iter().all(|r| r.address() != m.address())).collect();
+            rows.extend(more.iter().cloned());
+            complete = last || page + 1 == SEARCH_PAGES;
+            if !on_page(more) {
                 return Ok(());
             }
-            if items.len() < SEARCH_PAGE {
+            if complete {
                 break;
             }
         }
-        let mut searches = self.searches.lock().unwrap();
-        if self.store.age() == age {
-            searches.truncate(SEARCHES - 1);
-            searches.insert(0, (text.to_owned(), thorough, all));
+        if let Some(found) = self.searches.lock().unwrap().iter_mut().find(|f| f.text == text) {
+            found.parts[part] = (rows, complete);
         }
         Ok(())
+    }
+
+    /// The songs that were found together with this one, from it on.
+    pub fn found_with(&self, uri: &str) -> Vec<String> {
+        let searches = self.searches.lock().unwrap();
+        let mut lists = searches.iter().map(|f| f.parts[0].0.iter().map(Item::address).skip_while(|a| *a != uri));
+        let songs: Vec<_> = lists
+            .find_map(|l| Some(l.map(str::to_owned).collect::<Vec<_>>()).filter(|l| !l.is_empty()))
+            .unwrap_or_default();
+        if songs.is_empty() {
+            vec![uri.to_owned()]
+        } else {
+            songs
+        }
+    }
+
+    /// The results the user opened, the latest first.
+    pub fn recent(&self) -> Vec<Item> {
+        self.store.read(RECENT_NAME).map(|list| list.rows).unwrap_or_default()
+    }
+
+    /// Remembers that a result was opened.
+    pub fn remember(&self, address: &str) {
+        let age = self.store.age();
+        let mut rows = self.recent();
+        let is_it = |row: &&Item| !address.is_empty() && row.address() == address;
+        let found = {
+            let searches = self.searches.lock().unwrap();
+            let mut all = searches.iter().flat_map(|f| f.parts.iter().flat_map(|(rows, _)| rows));
+            all.find(is_it).or_else(|| rows.iter().find(is_it)).cloned()
+        };
+        let Some(found) = found else { return };
+        rows.retain(|row| row.address() != address);
+        rows.insert(0, found);
+        rows.truncate(RECENT);
+        self.store.write(RECENT_NAME, age, &Saved { rows, ..Saved::default() });
+    }
+
+    pub fn forget_recent(&self) {
+        self.store.write(RECENT_NAME, self.store.age(), &Saved::default());
     }
 
     /// Loads the page of an album or artist, or hands over the saved one if it
@@ -836,20 +1067,68 @@ impl Api {
         parse_track(&self.call(&format!("{API}tracks/{id}"), &[], None)?, 0).ok_or(ApiError::NotFound)
     }
 
-    /// Whether a song or an album is in the user's library. Spotify only gets asked
-    /// if the saved list of liked songs cannot tell.
-    pub fn is_liked(&self, uri: &str) -> Result<bool, ApiError> {
-        if uri.starts_with("spotify:track:") && self.is_fresh("liked", LIKED_FRESH) {
-            if let Some(list) = self.store.read("liked").filter(Saved::complete) {
-                return Ok(list.rows.iter().filter_map(Item::song).any(|t| t.uri == uri));
+    /// Keeps in memory which songs are liked, so that no heart has to wait.
+    fn know_liked(&self, list: &Saved) {
+        if list.complete() {
+            let ids = list.rows.iter().filter_map(Item::song).map(|t| t.uri.trim_start_matches(SONG).into());
+            self.hearts.lock().unwrap().saved = Some(ids.collect());
+        }
+    }
+
+    /// Whether the user likes a song or an album, if Pebble knows it without
+    /// asking, and whether that is recent enough to rely on.
+    pub fn heart(&self, uri: &str) -> Option<(bool, bool)> {
+        let hearts = self.hearts.lock().unwrap();
+        if let Some((liked, at)) = hearts.answers.get(uri) {
+            return Some((*liked, at.elapsed() < LIKED_FRESH));
+        }
+        let liked = hearts.saved.as_ref()?.contains(uri.strip_prefix(SONG)?);
+        Some((liked, self.is_fresh("liked", LIKED_FRESH)))
+    }
+
+    /// Asks Spotify about all of these that Pebble is not sure of, in one request.
+    pub fn ask_hearts(&self, uris: &[&str]) -> Result<(), ApiError> {
+        let mut unsure: Vec<&str> = Vec::new();
+        for uri in uris {
+            if !unsure.contains(uri) && !matches!(self.heart(uri), Some((_, true))) {
+                unsure.push(uri);
             }
         }
-        Ok(self.call(&format!("{API}me/library/contains"), &[("uris", uri)], None)?[0] == true)
+        unsure.truncate(HEARTS);
+        if unsure.is_empty() {
+            return Ok(());
+        }
+        let asked = Instant::now();
+        let reply = self.call(&format!("{API}me/library/contains"), &[("uris", &unsure.join(","))], None)?;
+        let answers = &mut self.hearts.lock().unwrap().answers;
+        answers.retain(|_, (_, at)| at.elapsed() < LIKED_FRESH);
+        for (uri, liked) in unsure.iter().zip(list(&reply)) {
+            // The user may have changed it meanwhile.
+            if answers.get(*uri).is_none_or(|(_, at)| *at < asked) {
+                answers.insert(uri.to_string(), (*liked == true, Instant::now()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a song or an album is in the user's library.
+    pub fn is_liked(&self, uri: &str) -> Result<bool, ApiError> {
+        self.ask_hearts(&[uri])?;
+        self.heart(uri).map(|(liked, _)| liked).ok_or(ApiError::NotFound)
     }
 
     pub fn like(&self, uri: &str, like: bool) -> Result<(), ApiError> {
+        let answer = |liked| {
+            let mut hearts = self.hearts.lock().unwrap();
+            hearts.answers.insert(uri.to_owned(), (liked, Instant::now()));
+            if let (Some(saved), Some(id)) = (&mut hearts.saved, uri.strip_prefix(SONG)) {
+                _ = if liked { saved.insert(id.into()) } else { saved.remove(id) };
+            }
+        };
+        answer(like);
         let method = if like { Method::Put } else { Method::Delete };
-        self.send(method, &format!("{API}me/library"), &[("uris", uri)], None)?;
+        self.send(method, &format!("{API}me/library"), &[("uris", uri)], None).inspect_err(|_| answer(!like))?;
+        answer(like);
         if uri.starts_with("spotify:album:") {
             self.store.doubt("albums");
             return Ok(());
@@ -1007,6 +1286,73 @@ impl Api {
     }
 }
 
+/// The address of a song without its ID.
+const SONG: &str = "spotify:track:";
+/// The saved list of results that were opened.
+const RECENT_NAME: &str = "recent";
+
+impl Found {
+    fn new(text: &str, reply: &Value, me: &str) -> Self {
+        let parts = std::array::from_fn(|part| results(reply, part, 0, me));
+        let mut all = Vec::new();
+        if let Some(top) = best(text, reply, &parts) {
+            all.push(Item::Heading("Top result".into()));
+            all.push(top);
+        }
+        for (part, (rows, _)) in parts.iter().enumerate().filter(|(_, (rows, _))| !rows.is_empty()) {
+            all.push(Item::Section(KINDS[part].0));
+            all.extend(rows.iter().take(SEARCH_SHARES[part]).cloned());
+        }
+        Found { text: text.to_owned(), all, parts }
+    }
+}
+
+/// The results of one of the KINDS, and whether there are no more.
+fn results(reply: &Value, part: usize, offset: usize, me: &str) -> (Vec<Item>, bool) {
+    let found = &reply[format!("{}s", KINDS[part].1)]["items"];
+    let read = |(i, item): (usize, &Value)| match KINDS[part].0 {
+        Kind::All | Kind::Songs => parse_track(item, offset + i).map(Item::Song),
+        Kind::Artists => parse_artist(item),
+        Kind::Albums => parse_album(item, true).map(Item::Album),
+        Kind::Playlists => parse_playlist(item, me).map(Item::Playlist),
+    };
+    (list(found).enumerate().filter_map(read).collect(), list(found).count() < SEARCH_PAGE)
+}
+
+/// Letters and digits in lower case, in words.
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// Everything that was typed is in this name. The last word may not be finished.
+fn fits(typed: &[String], name: &str) -> bool {
+    let name = words(name);
+    let last = typed.len().wrapping_sub(1);
+    let found = |(i, word): (usize, &String)| name.iter().any(|n| n == word || (i == last && n.starts_with(word)));
+    !typed.is_empty() && typed.iter().enumerate().all(found)
+}
+
+/// The result that was most likely meant. Spotify sorts each kind by itself but
+/// does not say which one is best.
+fn best(text: &str, reply: &Value, [songs, artists, albums, playlists]: &[(Vec<Item>, bool); 4]) -> Option<Item> {
+    let typed = words(text);
+    let [song, artist, album, playlist] = [songs, artists, albums, playlists].map(|(rows, _)| rows.first());
+    let by = |id: &str| songs.0.iter().filter_map(Item::song).filter(|t| t.artists.iter().any(|a| a.id == id)).count();
+    let artist_fits = matches!(artist, Some(Item::Artist(a, _)) if fits(&typed, &a.name) && by(&a.id) >= FAMOUS);
+    let song_fits = song.and_then(Item::song).is_some_and(|t| fits(&typed, &format!("{} {}", t.title, t.artist)));
+    let album_fits = matches!(album, Some(Item::Album(a)) if fits(&typed, &format!("{} {}", a.name, a.details)));
+    let playlist_fits = matches!(playlist, Some(Item::Playlist(p)) if fits(&typed, &p.name));
+    let fitting = [(artist_fits, artist), (song_fits, song), (album_fits, album), (playlist_fits, playlist)];
+    let first = fitting.into_iter().filter(|(fits, _)| *fits).find_map(|(_, item)| item);
+    let top = first.or(song).or(artist).or(album).or(playlist)?;
+    // The same picture again, but sharp at a larger size.
+    let is_it = |found: &&Value| found["uri"].as_str().is_some_and(|uri| uri.ends_with(top.address()));
+    let raw = KINDS.iter().find_map(|(_, name)| list(&reply[format!("{name}s")]["items"]).find(is_it));
+    let images =
+        raw.map_or(&Value::Null, |r| if r["album"].is_object() { &r["album"]["images"] } else { &r["images"] });
+    Some(Item::Top(Box::new(top.clone()), pick_image(images, LARGE_COVER)))
+}
+
 /// What to do after a page of a long list.
 #[derive(PartialEq)]
 enum Next {
@@ -1054,7 +1400,7 @@ fn kind(method: Method, url: &str) -> String {
     format!("{method} {}", parts.join("/"))
 }
 
-fn read_blocked(file: &std::path::Path) -> BTreeMap<String, u64> {
+fn read_times(file: &std::path::Path) -> BTreeMap<String, u64> {
     let saved = std::fs::read(file).ok().and_then(|text| serde_json::from_slice::<Value>(&text).ok());
     let entries = saved.as_ref().and_then(Value::as_object).into_iter().flatten();
     entries.filter_map(|(kind, until)| Some((kind.clone(), until.as_u64()?))).collect()
@@ -1098,6 +1444,18 @@ fn in_order<T: Send, E: Send>(
         }
         Ok(())
     })
+}
+
+/// The seconds since 1970 of a time like 2026-12-31T23:59:59.123Z.
+fn unix_seconds(time: &str) -> Option<u64> {
+    let mut numbers = time.split(|c: char| !c.is_ascii_digit()).map(|n| n.parse::<i64>().ok());
+    let [year, month, day, hour, minute, second] = std::array::from_fn(|_| numbers.next().flatten());
+    let (year, month) = (year?, month?);
+    // Years start in March here, so that a leap day is their last one.
+    let year = if month < 3 { year - 1 } else { year };
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day? - 1;
+    let days = 365 * year + year / 4 - year / 100 + year / 400 + day_of_year - 719_468;
+    u64::try_from(days * 86_400 + hour? * 3600 + minute? * 60 + second?).ok()
 }
 
 fn play_body(start: &Start) -> Value {
@@ -1149,20 +1507,40 @@ fn parse_album(album: &Value, by: bool) -> Option<Album> {
 }
 
 fn parse_playlists(page: &Value, me: &str) -> Vec<Playlist> {
-    page["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|p| Playlist {
-            id: text(&p["id"]),
-            name: text(&p["name"]),
-            uri: text(&p["uri"]),
-            cover_url: pick_image(&p["images"], SMALL_COVER),
-            large_cover_url: pick_image(&p["images"], LARGE_COVER),
-            editable: p["collaborative"] == true || (!me.is_empty() && p["owner"]["id"] == me),
-        })
-        .filter(|p| plain(&p.id))
-        .collect()
+    list(&page["items"]).filter_map(|p| parse_playlist(p, me)).collect()
+}
+
+fn parse_playlist(playlist: &Value, me: &str) -> Option<Playlist> {
+    let id = playlist["id"].as_str().filter(|id| plain(id))?;
+    Some(Playlist {
+        id: id.to_owned(),
+        name: text(&playlist["name"]),
+        uri: text(&playlist["uri"]),
+        cover_url: pick_image(&playlist["images"], SMALL_COVER),
+        large_cover_url: pick_image(&playlist["images"], LARGE_COVER),
+        editable: playlist["collaborative"] == true || (!me.is_empty() && playlist["owner"]["id"] == me),
+        by: text(&playlist["owner"]["display_name"]),
+    })
+}
+
+#[derive(Clone, Copy)]
+pub enum Size {
+    Middle,
+    Large,
+}
+
+/// The address of the same cover in another size. Spotify's covers of albums
+/// have the size in the middle of their address, all others stay as they are.
+pub fn cover_of_size(url: &str, size: Size) -> String {
+    const START: &str = "https://i.scdn.co/image/ab67616d0000";
+    let code = match size {
+        Size::Middle => "1e02",
+        Size::Large => "b273",
+    };
+    match url.strip_prefix(START).and_then(|rest| rest.get(4..)) {
+        Some(rest) => format!("{START}{code}{rest}"),
+        None => url.to_owned(),
+    }
 }
 
 /// The smallest picture that is wide enough, else the widest one. Pictures that
@@ -1444,6 +1822,101 @@ mod tests {
         assert_eq!(editable(""), expected(false));
     }
 
+    fn found(songs: &[(&str, &str)], artists: &[&str], albums: &[(&str, &str)]) -> Value {
+        let by = |name: &str| json!([{"name": name, "uri": format!("spotify:artist:{}", name.replace(' ', ""))}]);
+        let song = |(title, artist): &(&str, &str)| {
+            let uri = format!("spotify:track:{}", title.replace(' ', ""));
+            json!({"name": title, "uri": uri, "artists": by(artist), "album": {"images": [
+                {"width": 64, "url": "https://i/s"}, {"width": 300, "url": "https://i/m"}]}})
+        };
+        let album = |(name, artist): &(&str, &str)| {
+            let id = name.replace(' ', "");
+            json!({"id": id, "uri": format!("spotify:album:{id}"), "name": name, "artists": by(artist)})
+        };
+        json!({
+            "tracks": {"items": songs.iter().map(song).collect::<Vec<_>>()},
+            "artists": {"items": artists.iter().map(|a| by(a)[0].clone()).collect::<Vec<_>>()},
+            "albums": {"items": albums.iter().map(album).collect::<Vec<_>>()},
+            // Spotify leaves out playlists of its own this way.
+            "playlists": {"items": [null, {"id": "p1", "uri": "spotify:playlist:p1", "name": "Rain mix"}]},
+        })
+    }
+
+    #[test]
+    fn the_best_result_is_what_was_most_likely_meant() {
+        let top = |text: &str, reply: &Value| match Found::new(text, reply, "").all.into_iter().nth(1) {
+            Some(Item::Top(item, cover)) => (item.address().to_owned(), cover),
+            other => panic!("{other:?}"),
+        };
+        let band = [("Rain", "The Dots"), ("Snow", "The Dots"), ("Fog", "The Dots"), ("Dots", "Nobody")];
+        let reply = found(&band, &["The Dots", "Dots"], &[("Rain", "The Dots")]);
+        assert_eq!(top("the do", &reply).0, "TheDots", "an artist, also before the name is typed in full");
+        assert_eq!(top("rain", &reply), ("spotify:track:Rain".into(), "https://i/m".into()));
+        assert_eq!(top("Rain the DOTS", &reply).0, "spotify:track:Rain");
+        assert_eq!(top("rain mix", &reply).0, "p1");
+        let reply = found(&[("Come here", "The Dots")], &["Long Road"], &[("Long Road", "The Dots")]);
+        assert_eq!(top("long road", &reply).0, "LongRoad", "an album: nobody knows the artist");
+        assert_eq!(top("something else", &reply).0, "spotify:track:Comehere");
+        assert!(Found::new("x", &json!({}), "").all.is_empty());
+    }
+
+    #[test]
+    fn a_search_shows_some_of_every_kind_and_keeps_the_rest() {
+        let names: Vec<String> = (0..SEARCH_PAGE).map(|i| format!("Song {i}")).collect();
+        let songs: Vec<_> = names.iter().map(|n| (n.as_str(), "A")).collect();
+        let found = Found::new("song", &found(&songs, &["A"], &[]), "");
+        assert_eq!(
+            found.parts.each_ref().map(|(rows, last)| (rows.len(), *last)),
+            [(10, false), (1, true), (0, true), (1, true)]
+        );
+        let kinds: Vec<_> =
+            found.all.iter().filter_map(|i| if let Item::Section(k) = i { Some(*k) } else { None }).collect();
+        assert_eq!(kinds, [Kind::Songs, Kind::Artists, Kind::Playlists]);
+        assert_eq!(found.all.iter().filter_map(Item::song).count(), SEARCH_SHARES[0]);
+    }
+
+    #[test]
+    fn hearts_are_known_without_asking() {
+        let folder = std::env::temp_dir().join(format!("pebble-hearts-{}", std::process::id()));
+        let api = Api::new(folder.clone());
+        assert_eq!(api.heart("spotify:track:1"), None);
+        let list = saved(&[1, 2], 2);
+        api.know_liked(&saved(&[1, 2, 3], 2));
+        assert_eq!(api.heart("spotify:track:1"), None, "a part of the list proves nothing");
+        api.know_liked(&list);
+        assert_eq!(api.heart("spotify:track:1"), Some((true, false)), "nobody knows how old it is");
+        api.store.write("liked", 0, &list);
+        assert_eq!(
+            (api.heart("spotify:track:2"), api.heart("spotify:track:9")),
+            (Some((true, true)), Some((false, true)))
+        );
+        assert_eq!(api.heart("spotify:album:1"), None);
+        assert_eq!(api.ask_hearts(&["spotify:track:1", "spotify:track:9"]).is_ok(), true, "nothing to ask");
+        // Without a sign-in the change fails, and the heart is what it was.
+        assert!(api.like("spotify:track:2", false).is_err());
+        assert_eq!(api.heart("spotify:track:2"), Some((true, true)));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn remembers_what_was_opened() {
+        let folder = std::env::temp_dir().join(format!("pebble-recent-{}", std::process::id()));
+        let api = Api::new(folder.clone());
+        let songs = [("One", "A"), ("Two", "A")];
+        api.searches.lock().unwrap().push(Found::new("o", &found(&songs, &["A"], &[]), ""));
+        for address in ["spotify:track:One", "A", "spotify:track:One", "unknown", ""] {
+            api.remember(address);
+        }
+        let recent = || api.recent().iter().map(|i| i.address().to_owned()).collect::<Vec<_>>();
+        assert_eq!(recent(), ["spotify:track:One", "A"]);
+        api.searches.lock().unwrap().clear();
+        api.remember("A");
+        assert_eq!(recent(), ["A", "spotify:track:One"], "also from that list itself");
+        api.forget_recent();
+        assert!(recent().is_empty());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
     #[test]
     fn packs_artists_with_commas_in_their_names() {
         let artists =
@@ -1490,5 +1963,43 @@ mod tests {
         assert_eq!(stored_refresh(), None);
         assert_eq!(api.sign_out(), Ok(()), "signing out twice is fine");
         assert!(matches!(api.access_token(None), Err(ApiError::SignedOut)));
+    }
+
+    #[test]
+    fn reads_times() {
+        assert_eq!(unix_seconds("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(unix_seconds("2000-02-29T12:00:01.5Z"), Some(951_825_601));
+        assert_eq!(unix_seconds("2026-12-31T23:59:59.999Z"), Some(1_798_761_599));
+        assert_eq!(unix_seconds("yesterday"), None);
+        assert_eq!(unix_seconds("1960-01-01T00:00:00Z"), None);
+    }
+
+    #[test]
+    fn the_library_starts_with_what_was_played_last() {
+        let folder = std::env::temp_dir().join(format!("pebble-played-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let api = Api::new(folder.clone());
+        let artist = |id: &str| Item::Artist(Artist { id: id.into(), name: id.into() }, String::new());
+        let album = |id: &str| Item::Album(Album { id: id.into(), ..Album::default() });
+        let rows = vec![artist("a"), artist("b"), album("c"), album("d")];
+        assert_eq!(api.sort_by_use(rows.clone()), rows);
+        api.add_played([("spotify:album:d".into(), 5), ("spotify:artist:b".into(), 9), ("spotify:album:d".into(), 3)]);
+        assert_eq!(api.sort_by_use(rows.clone()), [artist("b"), album("d"), artist("a"), album("c")]);
+        // It is still known at the next start.
+        let again = Api::new(folder.clone());
+        assert_eq!(again.sort_by_use(rows.clone())[0], artist("b"));
+        again.note_played("spotify:album:c");
+        assert_eq!(again.sort_by_use(rows)[0], album("c"));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn finds_the_same_cover_in_other_sizes() {
+        let small = "https://i.scdn.co/image/ab67616d00004851c0ffee";
+        assert_eq!(cover_of_size(small, Size::Middle), "https://i.scdn.co/image/ab67616d00001e02c0ffee");
+        assert_eq!(cover_of_size(small, Size::Large), "https://i.scdn.co/image/ab67616d0000b273c0ffee");
+        for other in ["", "https://i.scdn.co/image/ab67616d0000", "https://mosaic.scdn.co/60/x", "file:C:/a.mp3"] {
+            assert_eq!(cover_of_size(other, Size::Middle), other);
+        }
     }
 }

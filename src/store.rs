@@ -206,7 +206,9 @@ fn from_row(row: &Item) -> Value {
         Item::Album(a) => json!(["album", a.id, a.name, a.cover_url, a.details]),
         Item::Artist(a, cover_url) => json!(["artist", a.id, a.name, cover_url]),
         Item::Heading(title) => json!(["heading", title]),
-        Item::Playlist(p) => json!(["playlist", p.id, p.name, p.uri, p.cover_url, p.large_cover_url, p.editable]),
+        // Only in search results, which are not saved.
+        Item::Top(..) | Item::Section(_) => Value::Null,
+        Item::Playlist(p) => json!(["playlist", p.id, p.name, p.uri, p.cover_url, p.large_cover_url, p.editable, p.by]),
     }
 }
 
@@ -236,6 +238,7 @@ fn to_row(row: &Value) -> Option<Item> {
             cover_url: at(4),
             large_cover_url: at(5),
             editable: row[6].as_bool()?,
+            by: at(7),
         }),
         _ => return None,
     })
@@ -272,6 +275,7 @@ mod tests {
             cover_url: String::new(),
             large_cover_url: "l".into(),
             editable: true,
+            by: "Somebody".into(),
         };
         Saved {
             header: Header {

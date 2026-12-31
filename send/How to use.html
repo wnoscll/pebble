@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pebble: how to use it</title>
+<style>
+  :root { --page: #1c1f1e; --pane: #262a28; --line: #3a403d; --text: #d9dedb; --strong: #fff; --dim: #a3aca7; --lit: #7fd1a6; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--text); font: 400 17px/1.6 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 48px 28px 100px; }
+  h1 { margin: 0 0 8px; font: 700 46px/1.05 "Segoe UI Variable Display", "Segoe UI", sans-serif; letter-spacing: -.02em; color: var(--strong); }
+  h2 { margin: 56px 0 10px; font: 650 27px/1.2 "Segoe UI Variable Display", "Segoe UI", sans-serif; color: var(--strong); }
+  p { margin: 0 0 12px; } .lead { font-size: 20px; line-height: 1.5; }
+  a { color: var(--lit); } a:focus-visible, summary:focus-visible { outline: 2px solid var(--lit); outline-offset: 3px; border-radius: 3px; }
+  b, dt { font-weight: 600; color: var(--strong); }
+  img { display: block; width: 100%; margin: 26px 0; border-radius: 12px; }
+  ol { margin: 0; padding: 0; list-style: none; counter-reset: n; }
+  ol li { position: relative; padding: 16px 0 16px 48px; border-top: 1px solid var(--line); counter-increment: n; }
+  ol li::before { content: counter(n); position: absolute; left: 0; top: 16px; width: 30px; height: 30px; border-radius: 15px; background: var(--pane); color: var(--lit); font-weight: 600; line-height: 30px; text-align: center; }
+  ul { padding-left: 20px; } ul li { margin: 5px 0; }
+  dl { margin: 0; } dt { margin-top: 14px; } dd { margin: 0; }
+  code { padding: 1px 6px; background: #333a36; border-radius: 4px; font: 15px Consolas, monospace; overflow-wrap: anywhere; }
+  details { border-top: 1px solid var(--line); } summary { padding: 13px 0; font-weight: 600; color: var(--strong); cursor: pointer; } details p { margin-left: 18px; }
+  .small { font-size: 15px; color: var(--dim); }
+</style>
+<main>
+  <h1>Pebble</h1>
+  <p class="lead">A small, fast Spotify player for Windows. It opens at once and takes little memory.</p>
+  <p>You need Windows 10 or 11 and Spotify <b>Premium</b>.</p>
+  <img src="pictures/windows.png" alt="The window of Pebble with the lists on the left, songs in the middle and the current song at the bottom">
+
+  <h2>Install it</h2>
+  <ol>
+    <li>Right-click the zip, choose <b>Extract All</b>, and open the new folder.</li>
+    <li>Double-click <b>Install Pebble</b>. If Windows shows a blue window, press <b>More info</b>, then <b>Run anyway</b>. It asks because Pebble comes from a person and not from a company.</li>
+  </ol>
+
+  <h2>The first start</h2>
+  <p>Spotify wants every user of a small player to have two free keys of their own. That takes about five minutes, once.</p>
+  <ol>
+    <li>Open the <a href="https://developer.spotify.com/dashboard">Spotify dashboard</a>, sign in with your Spotify account and create an app. Any name is fine. Tick <b>Web API</b> and <b>Web Playback SDK</b>, and put this in as the redirect address: <code>http://127.0.0.1:8990/login</code></li>
+    <li>Copy the <b>Client ID</b> of that app, paste it into Pebble and sign in in your browser.</li>
+    <li>Make a key on the <a href="https://developer.spotify.com/dashboard/soloist">Soloist page</a> and paste it into Pebble. Soloist is Spotify's own player without a window: it makes the sound.</li>
+    <li>Do the last step that Pebble shows on the screen. That was all.</li>
+  </ol>
+  <p class="small">Keep both keys to yourself. A friend needs their own.</p>
+
+  <h2>What it can do</h2>
+  <dl>
+    <dt>Search</dt><dd>Type, and choose songs, artists, albums or playlists above the results.</dd>
+    <dt>Your lists</dt><dd>On the left: liked songs, albums, your own music files, and your playlists in the order Spotify has them.</dd>
+    <dt>Queue</dt><dd>Point at a song and press + to play it next, like it, or put it into a playlist.</dd>
+    <dt>Lyrics</dt><dd>The microphone at the bottom, or Ctrl+L. A click on a line jumps there.</dd>
+    <dt>The large view</dt><dd>Click the cover at the bottom, or Ctrl+N. Esc goes back.</dd>
+    <dt>Where it plays</dt><dd>The button beside the volume: speakers, headphones, or Spotify on another device.</dd>
+    <dt>Settings</dt><dd>The wheel at the top: dark or light, loudness, glowing lyrics, sleep timer, and more. <b>Loud</b> is the loud mode of Spotify.</dd>
+  </dl>
+  <img src="pictures/windows-song.png" alt="The large view of a song with its cover and the lyrics">
+
+  <h2>New versions</h2>
+  <p>Pebble gets them by itself and uses them from its next start on. You can switch that off in the settings.</p>
+
+  <h2>When something is wrong</h2>
+  <details><summary>I closed the window and the music goes on</summary><p>Pebble stays beside the clock. Right-click its icon there and choose <b>Quit</b>.</p></details>
+  <details><summary>The sign-in page says the redirect address is wrong</summary><p>The address in your app at Spotify must be exactly <code>http://127.0.0.1:8990/login</code>, with http and not https.</p></details>
+  <details><summary>I want it gone</summary><p>Right-click the icon beside the clock, choose <b>Sign out...</b>, then <b>Quit</b>. Delete the folder <code>%LOCALAPPDATA%\Programs\Pebble</code>, the folder <code>.pebble</code> in your user folder, and the two shortcuts.</p></details>
+  <p class="small" style="margin-top:36px">Pebble is a free hobby project. It is not made or supported by Spotify. It has no servers, no ads and does not collect anything. <a href="https://github.com/wnoscll/pebble">Its source is on GitHub.</a></p>
+</main>
+</html>

@@ -1,5 +1,6 @@
 # Builds what others get into dist: both apps without the paths of this computer
-# in them, the licences and the checksums. See mobile/README.md for signing.
+# in them, the licences, the checksums, the zip for friends and update.json, which
+# tells every Pebble about the new version. See mobile/README.md for signing.
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
@@ -43,6 +44,22 @@ foreach ($private in $env:USERPROFILE, $env:USERPROFILE.Replace('\', '/'), $PSSc
         throw "Pebble.exe contains the path $private."
     }
 }
+
+node release.mjs sign
+Assert-Success 'The note for updates'
+
+# The zip for friends: an installer, a guide with its pictures inside, and Pebble.
+$pack = Join-Path $dist 'Pebble'
+$files = New-Item -ItemType Directory (Join-Path $pack 'files')
+Copy-Item 'send\Install Pebble.cmd' $pack
+Copy-Item 'send\setup.ps1', 'LICENSE', 'THIRD-PARTY-NOTICES.txt', (Join-Path $dist 'Pebble.exe') $files
+$guide = [regex]::Replace([IO.File]::ReadAllText("$PSScriptRoot\send\How to use.html"), 'src="pictures/([\w-]+\.png)"', {
+    param($m) 'src="data:image/png;base64,' + [Convert]::ToBase64String([IO.File]::ReadAllBytes("$PSScriptRoot\docs\$($m.Groups[1].Value)")) + '"'
+})
+if ($guide -match 'src="pictures') { throw 'A picture of the guide was not put in.' }
+[IO.File]::WriteAllText((Join-Path $pack 'How to use.html'), $guide)
+Compress-Archive $pack (Join-Path $dist 'Pebble.zip')
+Remove-Item $pack -Recurse -Force
 
 $sums = Get-ChildItem $dist | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" }
 [IO.File]::WriteAllText((Join-Path $dist 'SHA256SUMS.txt'), ($sums -join "`n") + "`n")

@@ -16,40 +16,19 @@ export global Theme {
     in-out property <color> accent: #ab93ee;
     in-out property <color> accent-text: #d2c5fb;
     in-out property <color> accent-glass: #8a68e0;
-    // How strong the color of the glass is, and the light on its rim. The tests
-    // in src/glass.rs use the same numbers.
+    // How strong this color is on a button, and how much the pointer adds. The
+    // tests in src/glass.rs use the same numbers.
     out property <float> glass: 0.56;
-    out property <color> rim: root.light ? #ffffffc0 : #ffffff59;
-    out property <color> shine: root.light ? #ffffff8c : #ffffff38;
+    out property <float> glass-lit: 0.08;
     out property <color> warning: root.light ? #84320a : #ffd08a;
     out property <string> icons: "Segoe Fluent Icons";
     // How long things take to react to the pointer.
-    out property <duration> quick: 130ms;
+    out property <duration> quick: 110ms;
     // Moves the bars beside the song that plays; stands still while it is paused.
     in-out property <int> beat;
     in-out property <bool> playing;
-}
-
-// A piece of glass, lit from above. Its color shows whatever lies behind it.
-component Glass inherits Rectangle {
-    in property <color> tint: Theme.accent-glass;
-    // How much of the color it has, and how much the pointer adds.
-    in property <float> strength: Theme.glass;
-    in property <float> lit;
-    property <float> depth: root.strength + 0.10 * root.lit;
-
-    background: @linear-gradient(180deg, root.tint.with-alpha(root.depth) 0%, root.tint.with-alpha(root.depth * 0.7) 100%);
-    border-width: 1px;
-    border-color: Theme.rim;
-    // The light that gathers below the upper edge.
-    Rectangle {
-        x: 1px;
-        y: 1px;
-        width: parent.width - 2px;
-        height: parent.height - 2px;
-        border-radius: parent.border-radius - 1px;
-        background: @linear-gradient(180deg, Theme.shine 0%, Theme.shine.transparentize(0.65) 30%, Theme.shine.with-alpha(0) 70%, Theme.shine.with-alpha(0.12) 100%);
-    }
+    // The line of the lyrics that is sung glows.
+    in-out property <bool> glow: true;
 }
 
 export component IconButton inherits Rectangle {
@@ -76,12 +55,12 @@ export component IconButton inherits Rectangle {
     animate lit { duration: Theme.quick; }
 
     // Gives way a little when it is pressed.
-    property <length> face: root.size - (touch.pressed ? 6px : 0px);
-    animate face { duration: touch.pressed ? 60ms : 320ms; easing: touch.pressed ? ease-out : cubic-bezier(0.3, 2.2, 0.5, 1); }
+    property <length> face: root.size - (touch.pressed ? 4px : 0px);
+    animate face { duration: touch.pressed ? 40ms : 160ms; easing: ease-out; }
     Rectangle {
         width: root.face;
         height: root.face;
-        border-radius: root.face / 2;
+        border-radius: 9px;
         background: Theme.selected.mix(Theme.selected.with-alpha(0), root.lit);
     }
     Text {
@@ -95,13 +74,12 @@ export component IconButton inherits Rectangle {
         height: 100%;
     }
     // Shows that a setting is on without relying on color alone.
-    property <length> dot: root.active ? 4px : 0px;
-    animate dot { duration: 280ms; easing: root.active ? cubic-bezier(0.3, 2.6, 0.5, 1) : ease-out; }
-    if root.dot > 0: Rectangle {
-        y: parent.height - 3px - self.height / 2;
-        width: root.dot;
-        height: root.dot;
-        border-radius: root.dot / 2;
+    property <length> mark: root.active ? 12px : 0px;
+    animate mark { duration: 140ms; easing: ease-out; }
+    if root.mark > 0: Rectangle {
+        y: parent.height - 4px;
+        width: root.mark;
+        height: 2px;
         background: Theme.accent-text;
     }
 
@@ -113,45 +91,53 @@ export component IconButton inherits Rectangle {
     }
 }
 
+// Flat: one color, without a rim or a shine. The pointer gives it the color of
+// the cover, which the most important one of a page always has.
 export component TextButton inherits Rectangle {
     in property <string> text;
     in property <string> icon;
+    // What it is about, if its text alone does not say it.
+    in property <string> label;
     in property <bool> enabled: true;
     in property <bool> primary;
+    // For places with little room.
+    in property <bool> small;
     callback clicked();
 
     accessible-role: button;
-    accessible-label: root.text;
+    accessible-label: root.label != "" ? root.label + ": " + root.text : root.text;
     accessible-enabled: root.enabled;
     accessible-action-default => { if (root.enabled) { root.clicked(); } }
 
-    height: 34px;
-    border-radius: 17px;
+    height: 32px;
+    opacity: root.enabled ? 1 : 0.4;
     property <float> lit: touch.has-hover && root.enabled ? 1 : 0;
     animate lit { duration: Theme.quick; }
-    opacity: root.enabled ? 1 : 0.4;
-    Glass {
-        border-radius: root.border-radius;
-        tint: root.primary ? Theme.accent-glass : Theme.text;
-        strength: root.primary ? Theme.glass : 0.10;
-        lit: root.lit;
+    property <length> press: touch.pressed && root.enabled ? 2px : 0px;
+    animate press { duration: touch.pressed ? 40ms : 160ms; easing: ease-out; }
+
+    Rectangle {
+        width: parent.width - 2 * root.press;
+        height: parent.height - root.press;
+        border-radius: 9px;
+        background: root.primary ? Theme.accent-glass.with-alpha(Theme.glass + Theme.glass-lit * root.lit) : Theme.accent-glass.with-alpha(0.42).mix(Theme.selected, root.lit);
     }
 
     HorizontalLayout {
-        padding-left: 16px;
-        padding-right: 18px;
+        padding-left: root.small ? 9px : root.icon != "" ? 12px : 14px;
+        padding-right: root.small ? 9px : 14px;
         spacing: 8px;
         alignment: center;
         if root.icon != "": Text {
             text: root.icon;
             font-family: Theme.icons;
-            font-size: 13px;
+            font-size: 12px;
             color: Theme.text;
             vertical-alignment: center;
         }
         Text {
             text: root.text;
-            font-size: 14px;
+            font-size: root.small ? 12px : 13px;
             font-weight: 600;
             color: Theme.text;
             vertical-alignment: center;
@@ -165,6 +151,26 @@ export component TextButton inherits Rectangle {
     }
 }
 
+// Several names of which one is chosen.
+export component Choices inherits HorizontalLayout {
+    in property <[string]> names;
+    in property <int> chosen;
+    in property <bool> small;
+    property <length> tall: root.small ? 26px : 30px;
+    callback picked(int);
+
+    height: root.tall;
+    spacing: root.small ? 5px : 6px;
+    alignment: start;
+    for name[i] in root.names: TextButton {
+        height: root.tall;
+        small: root.small;
+        text: name;
+        primary: i == root.chosen;
+        clicked => { root.picked(i); }
+    }
+}
+
 // A one-line text field, sunk into the surface it lies on.
 export component Field inherits Rectangle {
     in property <string> placeholder;
@@ -174,6 +180,12 @@ export component Field inherits Rectangle {
     in-out property <string> text <=> input.text;
     callback edited(string);
     callback accepted(string);
+    // The user is about to type.
+    callback entered();
+    // Escape was pressed although nothing is typed here.
+    callback left();
+    property <bool> focused: input.has-focus;
+    changed focused => { if (root.focused) { root.entered(); } }
 
     forward-focus: input;
     function clear() {
@@ -183,7 +195,7 @@ export component Field inherits Rectangle {
     }
 
     height: 36px;
-    border-radius: 14px;
+    border-radius: 11px;
     background: Theme.well;
     border-width: 1px;
     property <float> lit: input.has-focus ? 1 : 0;
@@ -240,6 +252,7 @@ export component Field inherits Rectangle {
                 accepted => { root.accepted(self.text); }
                 key-pressed(event) => {
                     if (event.text == Key.Escape && self.text != "") { root.clear(); return accept; }
+                    if (event.text == Key.Escape) { root.left(); }
                     return reject;
                 }
             }
@@ -261,6 +274,8 @@ export component Bar inherits Rectangle {
     in property <float> value;
     in property <string> label;
     in property <bool> enabled: true;
+    // How far one step of the mouse wheel goes.
+    in property <float> step: 0.05;
     callback released(float);
 
     property <float> pointer: clamp(touch.mouse-x / root.width, 0, 1);
@@ -295,11 +310,9 @@ export component Bar inherits Rectangle {
 
     height: 20px;
 
-    // Swells while it can be moved.
-    property <length> thickness: root.busy ? 8px : 5px;
+    // Swells while it can be moved. It has no knob, on purpose.
+    property <length> thickness: root.busy ? 8px : 4px;
     animate thickness { duration: Theme.quick; easing: ease-out; }
-    property <length> knob: root.busy ? 14px : 0px;
-    animate knob { duration: Theme.quick; easing: ease-out; }
 
     Rectangle {
         y: (parent.height - self.height) / 2;
@@ -313,15 +326,7 @@ export component Bar inherits Rectangle {
         width: parent.width * root.shown;
         height: root.thickness;
         border-radius: self.height / 2;
-        background: @linear-gradient(180deg, Theme.accent.mix(white, 0.55) 0%, Theme.accent 55%);
-    }
-    if root.knob > 0: Rectangle {
-        x: clamp(root.width * root.shown - self.width / 2, 0px, root.width - self.width);
-        y: (parent.height - self.height) / 2;
-        width: root.knob;
-        height: root.knob;
-        border-radius: root.knob / 2;
-        background: Theme.text;
+        background: Theme.accent;
     }
 
     touch := TouchArea {
@@ -332,6 +337,11 @@ export component Bar inherits Rectangle {
                 root.dropped = true;
                 root.released(root.pointer);
             }
+        }
+        scroll-event(event) => {
+            if (!root.enabled || event.delta-y == 0) { return reject; }
+            root.released(clamp(root.value + (event.delta-y > 0 ? root.step : -root.step), 0, 1));
+            return accept;
         }
     }
 }
@@ -468,13 +478,15 @@ export component Row inherits Rectangle {
     in property <bool> waiting;
     // Clicking plays the row, so show a play sign when pointing at it.
     in property <bool> plays;
+    // People have round pictures.
+    in property <bool> round;
     callback chosen();
 
     accessible-role: button;
     accessible-label: root.details != "" ? root.title + ", " + root.details : root.title;
     accessible-action-default => { root.chosen(); }
 
-    border-radius: 14px;
+    border-radius: 10px;
     property <bool> playing: root.active && root.plays;
     background: touch.pressed ? Theme.track : root.active && !root.playing ? Theme.selected : touch.has-hover && !root.playing ? Theme.hover : Theme.hover.with-alpha(0);
     animate background { duration: Theme.quick; }
@@ -495,6 +507,7 @@ export component Row inherits Rectangle {
             spacing: 12px;
             Cover {
                 width: self.height;
+                border-radius: root.round ? self.height / 2 : 7px;
                 source: root.cover;
                 loaded: root.has-cover;
                 icon: root.icon;
@@ -563,6 +576,70 @@ export component Row inherits Rectangle {
     }
 }
 
+// The best result of a search.
+export component TopResult inherits Rectangle {
+    in property <string> title;
+    in property <string> details;
+    in property <string> icon;
+    in property <image> cover;
+    in property <bool> has-cover;
+    in property <bool> round;
+    in property <bool> active;
+    in property <bool> waiting;
+    in property <bool> ready;
+    callback chosen();
+    callback play();
+
+    accessible-role: button;
+    accessible-label: root.title + ", " + root.details;
+    accessible-action-default => { root.chosen(); }
+
+    border-radius: 12px;
+    background: touch.pressed ? Theme.track : touch.has-hover ? Theme.selected : Theme.hover;
+    animate background { duration: Theme.quick; }
+    touch := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.chosen(); }
+        HorizontalLayout {
+            padding: 10px;
+            padding-right: 18px;
+            spacing: 16px;
+            Cover {
+                width: self.height;
+                border-radius: root.round ? self.height / 2 : 9px;
+                source: root.cover;
+                loaded: root.has-cover;
+                icon: root.icon;
+                beats: root.active;
+                waiting: root.waiting;
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 2px;
+                Text {
+                    text: root.title;
+                    font-family: "Segoe UI Variable Display";
+                    font-size: 24px;
+                    font-weight: 700;
+                    color: Theme.text;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.details;
+                    font-size: 13px;
+                    color: Theme.muted;
+                    overflow: elide;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                TextButton { text: "Play"; icon: "\u{f5b0}"; primary: true; enabled: root.ready; clicked => { root.play(); } }
+            }
+        }
+    }
+}
+
 // One of several things to choose from in a menu.
 export component Option inherits Rectangle {
     in property <string> title;
@@ -579,7 +656,7 @@ export component Option inherits Rectangle {
     accessible-checked: root.chosen;
     accessible-action-default => { if (!root.heading) { root.clicked(); } }
 
-    border-radius: 10px;
+    border-radius: 9px;
     background: touch.has-hover && !root.heading ? Theme.selected : Theme.selected.with-alpha(0);
     animate background { duration: Theme.quick; }
 

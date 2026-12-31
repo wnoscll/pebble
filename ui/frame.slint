@@ -1,4 +1,4 @@
-import { Theme } from "widgets.slint";
+import { IconButton, Theme } from "widgets.slint";
 
 component Circle inherits Rectangle {
     in property <color> tone;
@@ -15,19 +15,17 @@ component Circle inherits Rectangle {
 
     // Easier to hit than to see.
     width: 25px;
-    property <length> side: touch.pressed ? 15px : 17px;
+    property <length> side: touch.pressed ? 11px : 13px;
     animate side { duration: Theme.quick; easing: ease-out; }
     Rectangle {
         width: root.side;
         height: root.side;
         border-radius: self.width / 2;
-        background: @linear-gradient(180deg, root.tone.mix(white, 0.72) 0%, root.tone 60%);
-        border-width: 1px;
-        border-color: #00000030;
+        background: root.tone;
         Text {
             text: root.sign;
             font-family: Theme.icons;
-            font-size: 9px;
+            font-size: 8px;
             font-weight: 700;
             color: #000000b0;
             opacity: root.signs ? 1 : 0;
@@ -47,6 +45,11 @@ component Circle inherits Rectangle {
 export component TitleBar inherits Rectangle {
     in property <string> title;
     in property <bool> maximized;
+    // Only where there is something to set.
+    in property <bool> settable;
+    in property <bool> settings-open;
+    callback toggle-theme(Point);
+    callback toggle-settings();
     callback close();
     callback minimize();
     callback maximize();
@@ -77,5 +80,25 @@ export component TitleBar inherits Rectangle {
         red := Circle { tone: #ff5f57; sign: "\u{e8bb}"; label: "Close"; signs: parent.signs; clicked => { root.close(); } }
         yellow := Circle { tone: #febc2e; sign: "\u{e921}"; label: "Minimize"; signs: parent.signs; clicked => { root.minimize(); } }
         green := Circle { tone: #28c840; sign: root.maximized ? "\u{e923}" : "\u{e922}"; label: root.maximized ? "Restore" : "Maximize"; signs: parent.signs; clicked => { root.maximize(); } }
+    }
+    HorizontalLayout {
+        x: parent.width - self.width - 12px;
+        y: 4px;
+        width: self.preferred-width;
+        height: 30px;
+        spacing: 2px;
+        theme := IconButton {
+            size: 30px;
+            icon: Theme.light ? "\u{e708}" : "\u{e706}";
+            label: Theme.light ? "Dark theme" : "Light theme";
+            clicked => { root.toggle-theme({ x: theme.absolute-position.x + theme.width / 2, y: theme.absolute-position.y + theme.height / 2 }); }
+        }
+        if root.settable: IconButton {
+            size: 30px;
+            icon: "\u{e9e9}";
+            label: "Settings";
+            active: root.settings-open;
+            clicked => { root.toggle-settings(); }
+        }
     }
 }

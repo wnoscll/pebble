@@ -398,27 +398,37 @@ pub fn hole(
     let farthest = |at: f32, size: u32| at.abs().max((size as f32 - at).abs());
     let reach = farthest(from[0], width).hypot(farthest(from[1], height));
     let outer = progress * (reach + soft);
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-    let rows = (height as usize).div_ceil(workers);
+    let inner = (outer - soft).max(0.0);
     let length = width as usize;
-    std::thread::scope(|scope| {
-        let parts = rest.make_mut_slice().chunks_mut(rows * length).zip(picture.as_slice().chunks(rows * length));
-        for (part, (to, old)) in parts.enumerate() {
-            scope.spawn(move || {
-                for (i, (to, old)) in to.chunks_mut(length).zip(old.chunks(length)).enumerate() {
-                    let down = (part * rows + i) as f32 + 0.5 - from[1];
-                    for (x, (to, old)) in to.iter_mut().zip(old).enumerate() {
-                        let across = x as f32 + 0.5 - from[0];
-                        let gone = (outer - (across * across + down * down).sqrt()) / soft;
-                        let left = 1.0 - gone.clamp(0.0, 1.0);
-                        let share = (left * left * (3.0 - 2.0 * left) * 256.0) as u32;
-                        let part_of = |c: u8| ((c as u32 * share) >> 8) as u8;
-                        *to = Rgba8Pixel { r: part_of(old.r), g: part_of(old.g), b: part_of(old.b), a: part_of(255) };
-                    }
-                }
-            });
+    // Where a circle begins and ends in a row this far from its middle.
+    let cut = |radius: f32, down: f32| {
+        let half = (radius * radius - down * down).max(0.0).sqrt();
+        let place = |x: f32| x.clamp(0.0, width as f32) as usize;
+        if half > 0.0 {
+            (place(from[0] - half), place((from[0] + half).ceil()))
+        } else {
+            (0, 0)
         }
-    });
+    };
+    let rows = rest.make_mut_slice().chunks_mut(length).zip(picture.as_slice().chunks(length));
+    for (y, (to, old)) in rows.enumerate() {
+        let down = y as f32 + 0.5 - from[1];
+        // Only the soft edge has to be worked out: outside of it everything
+        // stays, and inside nothing does.
+        let (start, end) = cut(outer, down);
+        to[..start].copy_from_slice(&old[..start]);
+        to[end..].copy_from_slice(&old[end..]);
+        let (gone, back) = cut((inner - 1.0).max(0.0), down);
+        let (gone, back) = if gone < back { (gone, back) } else { (end, end) };
+        for x in (start..gone).chain(back..end) {
+            let across = x as f32 + 0.5 - from[0];
+            let left = 1.0 - ((outer - (across * across + down * down).sqrt()) / soft).clamp(0.0, 1.0);
+            let share = (left * left * (3.0 - 2.0 * left) * 256.0) as u32;
+            let part_of = |c: u8| ((c as u32 * share) >> 8) as u8;
+            let old = old[x];
+            to[x] = Rgba8Pixel { r: part_of(old.r), g: part_of(old.g), b: part_of(old.b), a: part_of(old.a) };
+        }
+    }
     rest
 }
 
@@ -475,12 +485,9 @@ mod tests {
                         continue;
                     }
                     let plain = [p.r, p.g, p.b].map(f32::from);
-                    // Buttons of tinted glass that the pointer lights up: Theme.glass,
-                    // what Glass in widgets.slint adds to it, and Theme.shine. Their
-                    // text is in the middle, where the color has lost a tenth and
-                    // the shine most of its strength.
-                    let shine = if is_light { 0.55 } else { 0.22 };
-                    let button = over(over(plain, (accents[2], (0.56 + 0.10) * 0.9)), ([255.0; 3], shine * 0.2));
+                    // Buttons that the pointer lights up: Theme.glass and
+                    // Theme.glass-lit.
+                    let button = over(plain, (accents[2], 0.56 + 0.08));
                     let on_button = contrast(color, button);
                     assert!(on_button >= 4.5, "light {is_light}, cover {n}: a button of {button:?} gives {on_button}");
                     // The song that plays lies on a little of the same glass.

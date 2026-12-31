@@ -1,14 +1,16 @@
 //! The current song in the media controls of Windows. They also bring the media
 //! keys of keyboards and headphones.
 
-use crate::soloist::State;
+use crate::soloist::{now_ms, Repeat, State};
 use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
 use slint::{Rgb8Pixel, SharedPixelBuffer};
 use windows::core::{factory, w, Result, HSTRING};
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Media::{
-    MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls, SystemMediaTransportControlsButton as Button,
-    SystemMediaTransportControlsButtonPressedEventArgs,
+    AutoRepeatModeChangeRequestedEventArgs, MediaPlaybackAutoRepeatMode as RepeatMode, MediaPlaybackStatus,
+    MediaPlaybackType, PlaybackPositionChangeRequestedEventArgs, ShuffleEnabledChangeRequestedEventArgs,
+    SystemMediaTransportControls, SystemMediaTransportControlsButton as Button,
+    SystemMediaTransportControlsButtonPressedEventArgs, SystemMediaTransportControlsTimelineProperties,
 };
 use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference};
 use windows::Win32::System::WinRT::ISystemMediaTransportControlsInterop;
@@ -21,7 +23,17 @@ pub enum Key {
     Pause,
     Next,
     Previous,
+    /// To this place in the song, in milliseconds.
+    Seek(u64),
+    Shuffle(bool),
+    Repeat(Repeat),
 }
+
+/// Windows counts time in steps of 100 ns.
+const TICKS: i64 = 10_000;
+/// Windows counts on by itself while a song plays, so it only has to hear when
+/// that is off by more than this, in milliseconds.
+const DRIFT: u64 = 700;
 
 pub type Cover = RandomAccessStreamReference;
 
@@ -29,12 +41,15 @@ pub struct Controls {
     system: SystemMediaTransportControls,
     /// Title and artist that are shown.
     song: (String, String),
+    /// The place in the song that Windows knows, and since when.
+    told: State,
+    options: Option<(bool, Repeat)>,
 }
 
 impl Controls {
     /// Has to be called on a thread that handles window messages. `on_key` is
     /// called on another one.
-    pub fn new(on_key: impl Fn(Key) + Send + 'static) -> Result<Self> {
+    pub fn new(on_key: impl Fn(Key) + Clone + Send + 'static) -> Result<Self> {
         // They belong to a window, and Pebble's own comes and goes. This one is
         // never shown.
         let system: SystemMediaTransportControls = unsafe {
@@ -47,6 +62,28 @@ impl Controls {
         system.SetIsPauseEnabled(true)?;
         system.SetIsNextEnabled(true)?;
         system.SetIsPreviousEnabled(true)?;
+        type Place = PlaybackPositionChangeRequestedEventArgs;
+        let key = on_key.clone();
+        system.PlaybackPositionChangeRequested(&TypedEventHandler::<_, Place>::new(move |_, asked| {
+            key(Key::Seek((asked.ok()?.RequestedPlaybackPosition()?.Duration / TICKS).max(0) as u64));
+            Ok(())
+        }))?;
+        let key = on_key.clone();
+        type Shuffled = ShuffleEnabledChangeRequestedEventArgs;
+        system.ShuffleEnabledChangeRequested(&TypedEventHandler::<_, Shuffled>::new(move |_, asked| {
+            key(Key::Shuffle(asked.ok()?.RequestedShuffleEnabled()?));
+            Ok(())
+        }))?;
+        let key = on_key.clone();
+        type Repeated = AutoRepeatModeChangeRequestedEventArgs;
+        system.AutoRepeatModeChangeRequested(&TypedEventHandler::<_, Repeated>::new(move |_, asked| {
+            key(Key::Repeat(match asked.ok()?.RequestedAutoRepeatMode()? {
+                RepeatMode::Track => Repeat::Track,
+                RepeatMode::List => Repeat::Context,
+                _ => Repeat::Off,
+            }));
+            Ok(())
+        }))?;
         type Pressed = SystemMediaTransportControlsButtonPressedEventArgs;
         system.ButtonPressed(&TypedEventHandler::<_, Pressed>::new(move |_, pressed| {
             match pressed.ok()?.Button()? {
@@ -58,7 +95,7 @@ impl Controls {
             }
             Ok(())
         }))?;
-        Ok(Controls { system, song: Default::default() })
+        Ok(Controls { system, song: Default::default(), told: State::default(), options: None })
     }
 
     pub fn show(&mut self, state: &State) -> Result<()> {
@@ -68,6 +105,16 @@ impl Controls {
             (true, _) => MediaPlaybackStatus::Playing,
             (false, _) => MediaPlaybackStatus::Paused,
         })?;
+        if self.options != Some((state.shuffle, state.repeat)) {
+            self.system.SetShuffleEnabled(state.shuffle)?;
+            self.system.SetAutoRepeatMode(match state.repeat {
+                Repeat::Off => RepeatMode::None,
+                Repeat::Context => RepeatMode::List,
+                Repeat::Track => RepeatMode::Track,
+            })?;
+            self.options = Some((state.shuffle, state.repeat));
+        }
+        self.show_place(state)?;
         let song = (state.title.clone(), state.artist.clone());
         if self.song == song {
             return Ok(());
@@ -79,6 +126,26 @@ impl Controls {
         music.SetArtist(&HSTRING::from(&song.1))?;
         self.song = song;
         display.Update()
+    }
+
+    /// Tells Windows where in the song the player is, if it does not know.
+    fn show_place(&mut self, state: &State) -> Result<()> {
+        let now = now_ms();
+        let same = (&self.told.uri, self.told.duration_ms, self.told.playing)
+            == (&state.uri, state.duration_ms, state.playing);
+        if same && self.told.position_now(now).abs_diff(state.position_now(now)) < DRIFT {
+            return Ok(());
+        }
+        let time = |ms: u64| TimeSpan { Duration: ms as i64 * TICKS };
+        let line = SystemMediaTransportControlsTimelineProperties::new()?;
+        line.SetStartTime(time(0))?;
+        line.SetMinSeekTime(time(0))?;
+        line.SetEndTime(time(state.duration_ms))?;
+        line.SetMaxSeekTime(time(state.duration_ms))?;
+        line.SetPosition(time(state.position_now(now)))?;
+        self.system.UpdateTimelineProperties(&line)?;
+        self.told = state.clone();
+        Ok(())
     }
 
     pub fn show_cover(&self, cover: Option<&Cover>) -> Result<()> {

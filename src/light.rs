@@ -13,7 +13,7 @@ const EASE: f32 = 1.25;
 /// Where nobody sings, the light fills the dots until somebody does.
 pub const DOTS: &str = "\u{2022} \u{2022} \u{2022}";
 /// How many letters the edge of the light is wide.
-const EDGE: f32 = 7.0;
+pub const EDGE: f32 = 7.0;
 /// An introduction longer than this gets dots of its own.
 const INTRODUCTION: u64 = 3500;
 
